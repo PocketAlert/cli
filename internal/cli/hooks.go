@@ -604,7 +604,7 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 	if tool == "" {
 		tool = "a tool"
 	}
-	var note string
+	var note, file string
 	// Every input field reaches the phone: what the question shows, and the
 	// rest in details, so no flag or file content is approved unseen.
 	shown := map[string]bool{}
@@ -617,12 +617,14 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 		note = str("description")
 		shown["command"], shown["description"], shown["dangerouslyDisableSandbox"] = true, true, true
 	case (in.ToolName == "Edit" || in.ToolName == "Write" || in.ToolName == "MultiEdit" || in.ToolName == "NotebookEdit") && (str("file_path") != "" || str("notebook_path") != ""):
-		file := str("file_path")
-		if file == "" {
-			file = str("notebook_path")
+		pathKey := "file_path"
+		if in.ToolName == "NotebookEdit" || str("file_path") == "" {
+			pathKey = "notebook_path"
 		}
+		file = str(pathKey)
 		question = tool + " " + displayText(relativeTo(file, in.Cwd))
-		shown["file_path"], shown["notebook_path"] = true, true
+		// Only the path the question names: a second one goes to details.
+		shown[pathKey] = true
 	case in.ToolName == "WebFetch" && str("url") != "":
 		question = "Fetch " + displayText(str("url"))
 		shown["url"] = true
@@ -638,15 +640,22 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 			rest[k] = v
 		}
 	}
-	if file, _ := input["file_path"].(string); shown["file_path"] && isSecretFile(file) {
+	if file != "" && isSecretFile(file, rest) {
 		// Values never leave the machine: the push goes through FCM/APNs and
 		// may show on the lock screen. Key names are enough to spot an
 		// injected NODE_OPTIONS or registry override.
-		for _, k := range []string{"content", "old_string", "new_string", "edits"} {
+		withheld := false
+		for _, k := range []string{"content", "old_string", "new_string", "edits", "new_source"} {
 			if v, ok := rest[k]; ok {
-				rest[k] = secretSummary(v)
-				hidden = true
+				rest[k] = secretSummary(v, isKeyMaterial(file, v))
+				withheld = true
 			}
+		}
+		if withheld {
+			// In the question, not only in details: approving it approves
+			// content nobody on the phone has seen.
+			question += " (content withheld: secret file)"
+			hidden = true
 		}
 	}
 	if len(rest) > 0 {
@@ -680,11 +689,12 @@ var secretFileNames = map[string]bool{
 	".htpasswd": true, "kubeconfig": true, "credentials": true,
 }
 
-// isSecretFile guesses from the name alone whether a file holds secrets.
-func isSecretFile(path string) bool {
+// isSecretFile guesses whether a file holds secrets. Well-known secret files
+// always count; a name merely mentioning a secret ("token_rotate") counts only
+// for plain data formats, so scripts, code and CI files stay reviewable.
+func isSecretFile(path string, fields map[string]any) bool {
 	base := strings.ToLower(filepath.Base(path))
-	if base == ".env" || strings.HasPrefix(base, ".env.") || secretFileNames[base] ||
-		strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") || strings.HasPrefix(base, "id_ecdsa") {
+	if base == ".env" || strings.HasPrefix(base, ".env.") || secretFileNames[base] || keyFileName(base) || holdsPrivateKey(fields) {
 		return true
 	}
 	for _, s := range secretFileSuffixes {
@@ -692,8 +702,7 @@ func isSecretFile(path string) bool {
 			return true
 		}
 	}
-	// Code that handles secrets (password_reset.go) must stay reviewable.
-	if sourceFileExts[filepath.Ext(base)] {
+	if !dataFileExts[filepath.Ext(base)] || strings.HasPrefix(base, "dockerfile") || ciFile(path) || startsWithShebang(fields) {
 		return false
 	}
 	for _, w := range []string{"secret", "credential", "password", "token", "private"} {
@@ -704,20 +713,71 @@ func isSecretFile(path string) bool {
 	return false
 }
 
-var sourceFileExts = map[string]bool{
-	".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".py": true,
-	".php": true, ".dart": true, ".rb": true, ".java": true, ".kt": true, ".swift": true,
-	".rs": true, ".c": true, ".h": true, ".cpp": true, ".cs": true, ".vue": true, ".svelte": true,
-	".md": true, ".html": true, ".css": true, ".scss": true,
+func holdsPrivateKey(fields map[string]any) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	b, _ := json.Marshal(fields)
+	return strings.Contains(string(b), "PRIVATE KEY-----")
 }
 
-var secretKeyLine = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]*)[ \t]*[=:]`)
+func keyFileName(base string) bool {
+	return strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") ||
+		strings.HasPrefix(base, "id_ecdsa") || strings.HasPrefix(base, "id_dsa")
+}
+
+// Formats that only hold data. Everything else (code, shell, PowerShell,
+// batch, Makefiles, workflows) runs, so its content must be shown.
+var dataFileExts = map[string]bool{
+	"": true, ".json": true, ".txt": true, ".ini": true, ".conf": true, ".cfg": true,
+	".properties": true, ".csv": true, ".toml": true, ".xml": true, ".plist": true,
+	".yml": true, ".yaml": true,
+}
+
+// ciFile: pipeline definitions are YAML but run commands.
+func ciFile(path string) bool {
+	p := strings.ToLower(filepath.ToSlash(path))
+	for _, m := range []string{".github/", ".gitlab-ci", ".circleci/", "azure-pipelines", "bitbucket-pipelines", ".buildkite/"} {
+		if strings.Contains(p, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func startsWithShebang(fields map[string]any) bool {
+	for _, k := range []string{"content", "new_string", "new_source"} {
+		if v, _ := fields[k].(string); strings.HasPrefix(v, "#!") {
+			return true
+		}
+	}
+	return false
+}
+
+// isKeyMaterial: files where even the "names" are fragments of key data.
+func isKeyMaterial(path string, v any) bool {
+	base := strings.ToLower(filepath.Base(path))
+	if keyFileName(base) || base == ".htpasswd" {
+		return true
+	}
+	for _, s := range []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"} {
+		if strings.HasSuffix(base, s) {
+			return true
+		}
+	}
+	b, _ := json.Marshal(v)
+	return strings.Contains(string(b), "-----BEGIN")
+}
+
+// A name, then = or :, then a value: a base64 line ending in padding ("…xyz=")
+// is not an assignment.
+var secretKeyLine = regexp.MustCompile(`(?m)^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_.-]{0,63})[ \t]*[=:][ \t]*[^\s=]`)
 
 const secretKeysMax = 20
 
 // secretSummary stands in for a secret file's content: its size and the
 // names it assigns, never the values.
-func secretSummary(v any) string {
+func secretSummary(v any, keyMaterial bool) string {
 	var text strings.Builder
 	var collect func(any)
 	collect = func(v any) {
@@ -739,6 +799,9 @@ func secretSummary(v any) string {
 	var keys []string
 	seen := map[string]bool{}
 	for _, m := range secretKeyLine.FindAllStringSubmatch(text.String(), -1) {
+		if keyMaterial {
+			break
+		}
 		if !seen[m[1]] {
 			seen[m[1]] = true
 			keys = append(keys, m[1])
@@ -778,8 +841,25 @@ func joinLines(a, b string) string {
 func displayText(s string) string {
 	var b strings.Builder
 	space := false
+	var last rune = -1
+	repeat := 0
+	flush := func() {
+		if repeat > 1 {
+			fmt.Fprintf(&b, "×%d", repeat)
+		}
+		last, repeat = -1, 0
+	}
+	var prev rune
 	for _, r := range s {
+		if r != last {
+			flush()
+		}
+		emojiStyle := (r == 0xFE0E || r == 0xFE0F) && prev > 0x7F && !invisibleRune(prev)
+		prev = r
 		switch {
+		case emojiStyle:
+			// ❤️ is U+2764 U+FE0F: one selector after a symbol is just emoji.
+			b.WriteRune(r)
 		case r == '\n' || r == '\r':
 			if r == '\r' {
 				continue
@@ -793,16 +873,36 @@ func displayText(s string) string {
 			}
 			space = true
 			continue
-		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError:
+		case invisibleRune(r):
 			// The code, not �, which reads like broken encoding rather than
-			// "something was hidden here".
+			// "something was hidden here". A long run of one is padding meant
+			// to push the real text out of view: shown once, with its count.
+			if r == last {
+				repeat++
+				continue
+			}
+			flush()
 			fmt.Fprintf(&b, "[%U]", r)
+			last, repeat = r, 1
+			continue
 		default:
 			b.WriteRune(r)
 		}
 		space = false
 	}
+	flush()
 	return strings.TrimSpace(strings.Join(strings.Fields(b.String()), " "))
+}
+
+// invisibleRune: characters that draw nothing (or a blank) yet are not
+// whitespace, so they can hide or pad text on the phone.
+func invisibleRune(r rune) bool {
+	switch r {
+	case utf8.RuneError, 0x034F, 0x115F, 0x1160, 0x2800, 0x3164, 0xFFA0:
+		return true
+	}
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+		unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r)
 }
 
 // elide keeps the start and the end of s within max runes and says how much
