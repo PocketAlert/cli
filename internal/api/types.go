@@ -180,3 +180,42 @@ type APIKey struct {
 	IsActive  bool   `json:"is_active"`
 	CreatedAt string `json:"created_at"`
 }
+
+// AskCreate is POST /v1/ask (approvals): a push whose buttons answer it.
+type AskCreate struct {
+	Question        string          `json:"question"`
+	Title           string          `json:"title,omitempty"`
+	Details         string          `json:"details,omitempty"`
+	Options         []string        `json:"options,omitempty"`
+	AllowText       bool            `json:"allow_text,omitempty"`
+	TextPlaceholder string          `json:"text_placeholder,omitempty"`
+	DefaultAnswer   string          `json:"default_answer,omitempty"`
+	Timeout         int             `json:"timeout,omitempty"`
+	Wait            int             `json:"wait"`
+	ApplicationID   string          `json:"application_id,omitempty"`
+	DeviceID        string          `json:"device_id,omitempty"`
+	Level           json.RawMessage `json:"level,omitempty"`
+}
+
+type QuestionAnswer struct {
+	Option  *string `json:"option"`
+	Label   *string `json:"label"`
+	Text    *string `json:"text"`
+	Default bool    `json:"default"`
+}
+
+type QuestionOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// Question is the state of an approval: status pending, answered, expired or
+// cancelled; Answer is nil until there is one.
+type Question struct {
+	TID       string           `json:"tid"`
+	Status    string           `json:"status"`
+	Question  string           `json:"question"`
+	Options   []QuestionOption `json:"options"`
+	Answer    *QuestionAnswer  `json:"answer"`
+	ExpiresAt string           `json:"expires_at"`
+}
