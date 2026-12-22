@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `ask <question>`: a push with answer buttons; waits for the answer, prints it, exits 0 (first option), 1 (another option or text) or 2 (no answer). `--options`, `--text`, `--default`, `--timeout`, `--details`, delivery flags, `--json`.
+- `hooks install|uninstall|status`: Claude Code hooks. Permission prompts become a push with Approve / Deny / Reply buttons (a text reply denies and tells Claude why), plus pushes when Claude needs input or finishes. `--scope user|project|local`, `--timeout`, `--on-timeout deny|ask`, `--no-approve`, `--no-notify`, `--no-stop`. Both need the `/v1/ask` API.
+
 ## 2.1.0
 
 ### Added

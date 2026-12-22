@@ -21,6 +21,8 @@ Find out when a deploy finishes, a backup fails or a server goes down, without w
 - **Send from anywhere.** Run one command from a shell, a cron job, a Dockerfile or a GitHub Actions step.
 - **Never miss a long job.** `pocketalert exec -- make release` notifies you with the exit code, the duration and the last lines of output.
 - **Watch logs.** Pipe `tail -f` into `pocketalert watch`; bursts arrive as one push.
+- **Ask and wait.** `pocketalert ask "Deploy?"` blocks until you tap Approve or Deny, and the exit code tells your script which.
+- **Approve Claude Code from your phone.** `pocketalert hooks install` turns permission prompts into a push with Approve / Deny / Reply buttons.
 - **Alert levels.** Levels run from `silent` to `critical`, and critical alerts get through Do Not Disturb.
 - **Action buttons.** Open a URL, call a webhook or copy text right from the notification.
 - **Scheduled delivery.** Send at a set time or after a delay, and cancel any time.
@@ -143,6 +145,29 @@ pocketalert exec -t "Nightly import" --tail 20 -- python import.py
 
 The command's output shows as usual. When it exits, you get a push with ✓ or ✗, the duration and the last lines of output. `exec` passes the exit code through, so it is safe to use in CI and in `set -e` scripts.
 
+## Ask and wait for an answer
+
+```bash
+if pocketalert ask "Deploy v1.4.2 to production?"; then ./deploy.sh; fi
+pocketalert ask "Restart the database?" --options restart,skip --default skip --timeout 5m
+reason=$(pocketalert ask "Why roll back?" --text)
+```
+
+The question arrives as a push with answer buttons (Approve / Deny unless you pass `--options`). The answer is printed to stdout, and the exit code tells scripts what happened: `0` for the first option, `1` for another option or a text reply, `2` for no answer within `--timeout` (default 10m). With `--default` an unanswered question resolves to that option instead. Ctrl-C cancels the question and removes the push.
+
+## Approve Claude Code from your phone
+
+```bash
+pocketalert hooks install                      # all projects (~/.claude/settings.json)
+pocketalert hooks install --scope project --app <app-tid> --timeout 5m
+pocketalert hooks status
+pocketalert hooks uninstall
+```
+
+When Claude Code asks for permission, you get a push with **Approve**, **Deny** and **Reply** buttons. A text reply denies the action and passes your text to Claude as the reason. The push shows the whole call: the command or file first, then every other field (file content, edits, flags), and `Run WITHOUT SANDBOX` when Claude asks to skip the sandbox. Line breaks show as ⏎ and invisible characters as their code, like `[U+202E]`: a command that contains one is hiding something, so deny it. For `.env`, keys, certificates and other secret files the push shows only the size and the variable names, never the values. You also get a push when Claude needs input and when it finishes a turn (`--no-notify`, `--no-stop` turn these off).
+
+No answer within `--timeout` (default 10m) counts as Deny; with `--on-timeout ask` the prompt stays in the terminal instead. If the API can't be reached, the hook steps aside and Claude Code asks in the terminal as usual. Install only adds its own entries and leaves the rest of the settings file as it was; uninstall removes only them.
+
 ## Watch a log
 
 ```bash
@@ -161,6 +186,18 @@ Lines that arrive within `--batch` (default 5s) are grouped into one notificatio
   run: pocketalert exec -t "Deploy ${{ github.ref_name }}" -- make deploy
   env:
     POCKETALERT_API_KEY: ${{ secrets.POCKETALERT_API_KEY }}
+```
+
+**GitHub Actions: approve a deploy from your phone**
+
+```yaml
+- name: Wait for approval
+  run: pocketalert ask "Deploy ${{ github.sha }} to production?" --timeout 30m
+  timeout-minutes: 31
+  env:
+    POCKETALERT_API_KEY: ${{ secrets.POCKETALERT_API_KEY }}
+- name: Deploy
+  run: make deploy
 ```
 
 **Cron: alert only when the backup fails**
