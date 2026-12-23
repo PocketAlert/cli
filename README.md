@@ -153,7 +153,7 @@ pocketalert ask "Restart the database?" --options restart,skip --default skip --
 reason=$(pocketalert ask "Why roll back?" --text)
 ```
 
-The question arrives as a push with answer buttons (Approve / Deny unless you pass `--options`). The first option needs an unlocked phone. The answer is printed to stdout, and the exit code tells scripts what happened: `0` for the first option, `1` for another option or a text reply, `2` for no answer within `--timeout` (default 10m). With `--default` an unanswered question resolves to that option instead. Ctrl-C cancels the question and removes the push.
+The question arrives as a push with answer buttons (Approve / Deny unless you pass `--options`). Your own options need an unlocked phone, except the `--default` one. The answer is printed to stdout, and the exit code tells scripts what happened: `0` for the first option, `1` for another option or a text reply, `2` for no answer within `--timeout` (default 10m). With `--default` an unanswered question resolves to that option instead. Ctrl-C cancels the question and removes the push.
 
 ## Approve Claude Code from your phone
 

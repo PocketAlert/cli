@@ -102,10 +102,9 @@ func (o *askOpts) request(question string) (api.AskCreate, error) {
 	req.Timeout = int(o.timeout / time.Second)
 	for _, opt := range o.options {
 		if opt = strings.TrimSpace(opt); opt != "" {
-			// The first option exits 0 and lets `ask && deploy` go on, so it must
-			// not be tappable on a locked phone.
-			first := len(req.Options) == 0
-			req.Options = append(req.Options, api.AskOption{ID: opt, Label: opt, Auth: first})
+			// We can't tell which option is risky, so all need an unlocked phone.
+			// The default is exempt: it applies even if nobody answers.
+			req.Options = append(req.Options, api.AskOption{ID: opt, Label: opt, Auth: opt != o.defaultAnswer})
 		}
 	}
 	if o.placeholder != "" && !o.allowText {
