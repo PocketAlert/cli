@@ -186,7 +186,7 @@ type AskCreate struct {
 	Question        string          `json:"question"`
 	Title           string          `json:"title,omitempty"`
 	Details         string          `json:"details,omitempty"`
-	Options         []string        `json:"options,omitempty"`
+	Options         []AskOption     `json:"options,omitempty"`
 	AllowText       bool            `json:"allow_text,omitempty"`
 	TextPlaceholder string          `json:"text_placeholder,omitempty"`
 	DefaultAnswer   string          `json:"default_answer,omitempty"`
@@ -195,6 +195,15 @@ type AskCreate struct {
 	ApplicationID   string          `json:"application_id,omitempty"`
 	DeviceID        string          `json:"device_id,omitempty"`
 	Level           json.RawMessage `json:"level,omitempty"`
+}
+
+// AskOption is a button of a question. Auth asks the phone to be unlocked
+// before the tap counts.
+type AskOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Auth        bool   `json:"auth,omitempty"`
+	Destructive bool   `json:"destructive,omitempty"`
 }
 
 type QuestionAnswer struct {

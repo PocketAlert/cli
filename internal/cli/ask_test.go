@@ -74,7 +74,7 @@ func TestAskRequestBody(t *testing.T) {
 			t.Errorf("body[%s] = %v, want %v", k, body[k], v)
 		}
 	}
-	if opts, _ := body["options"].([]any); len(opts) != 2 || opts[0] != "restart" {
+	if opts, _ := body["options"].([]any); len(opts) != 2 || opts[0].(map[string]any)["id"] != "restart" {
 		t.Errorf("options = %v", body["options"])
 	}
 	if len(f.requests) != 1 {

@@ -430,7 +430,9 @@ func (a *app) apikeysCmd() *cobra.Command {
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Create an API key",
-		Args:  cobra.NoArgs,
+		// The API creates keys only for a signed-in session, never for another key.
+		Deprecated: "create keys at https://pocketalert.app/account/apikeys",
+		Args:       cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			var k api.APIKey
 			raw, err := a.client.Do(cmd.Context(), "POST", "/v1/apikeys", nil, map[string]string{"name": name}, &k)

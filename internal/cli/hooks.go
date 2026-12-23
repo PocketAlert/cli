@@ -484,10 +484,15 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *claudeHookIn
 		what = "approve? ⚠ long, check it"
 	}
 	req := api.AskCreate{
-		Question:        question,
-		Title:           in.titled(what),
-		Details:         details,
-		Options:         []string{"Approve", "Deny"},
+		Question: question,
+		Title:    in.titled(what),
+		Details:  details,
+		// Letting a command run must not be possible from somebody else's
+		// hands on a locked phone; denying it is always safe.
+		Options: []api.AskOption{
+			{ID: "Approve", Label: "Approve", Auth: true},
+			{ID: "Deny", Label: "Deny", Destructive: true},
+		},
 		AllowText:       true,
 		TextPlaceholder: "Deny and tell Claude why",
 		Timeout:         int(timeout / time.Second),

@@ -102,7 +102,7 @@ func (o *askOpts) request(question string) (api.AskCreate, error) {
 	req.Timeout = int(o.timeout / time.Second)
 	for _, opt := range o.options {
 		if opt = strings.TrimSpace(opt); opt != "" {
-			req.Options = append(req.Options, opt)
+			req.Options = append(req.Options, api.AskOption{ID: opt, Label: opt})
 		}
 	}
 	if o.placeholder != "" && !o.allowText {
@@ -110,7 +110,8 @@ func (o *askOpts) request(question string) (api.AskCreate, error) {
 	}
 	if o.defaultAnswer != "" {
 		known := len(req.Options) == 0 && !o.allowText && (o.defaultAnswer == "approve" || o.defaultAnswer == "deny")
-		for _, opt := range req.Options {
+		for _, option := range req.Options {
+			opt := option.ID
 			known = known || opt == o.defaultAnswer
 		}
 		if !known {

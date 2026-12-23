@@ -196,6 +196,10 @@ func TestHookPermissionApprove(t *testing.T) {
 	if body["timeout"] != float64(120) || body["allow_text"] != true {
 		t.Errorf("timeout/allow_text = %v / %v", body["timeout"], body["allow_text"])
 	}
+	opts, _ := body["options"].([]any)
+	if len(opts) != 2 || opts[0].(map[string]any)["auth"] != true || opts[1].(map[string]any)["auth"] != nil {
+		t.Errorf("only Approve must require an unlocked phone: %v", opts)
+	}
 	if got := f.last(); got.Query != "wait=25" {
 		t.Errorf("poll query = %q", got.Query)
 	}
