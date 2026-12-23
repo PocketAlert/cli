@@ -533,6 +533,9 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *hookInput) e
 	if timeout < approvalMinTimeout {
 		timeout = approvalMinTimeout
 	}
+	if ambiguousPatch(in) {
+		return a.hookNotify(ctx, o, in, "answer in the terminal", "This patch can't be shown reliably on the phone. Review it on the computer.")
+	}
 	question, details, hidden := describeToolCall(in)
 	what := "approve?"
 	if hidden {
@@ -766,6 +769,26 @@ const secretWithheldNote = " (content withheld: secret file)"
 
 var patchFileLine = regexp.MustCompile(`^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$`)
 
+// ambiguousPatch reports an indented file header. Depending on the place and
+// the Codex version it starts a new file or is a line of the current one, so
+// the content can't be attributed: read one way, code hides behind a withheld
+// .env; read the other, the .env values leak.
+func ambiguousPatch(in *hookInput) bool {
+	if in.source().canonicalTool(in.ToolName) != "apply_patch" {
+		return false
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(in.ToolInput, &input)
+	for _, line := range strings.Split(input.Command, "\n") {
+		if trimmed := strings.TrimSpace(line); !strings.HasPrefix(line, "***") && patchFileLine.MatchString(trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
 // reviewPatch lists the files a Codex patch touches and replaces the lines of
 // secret files with a summary. The other files stay readable, so a harmless
 // .env edit can't be used to hide what else the patch does.
@@ -795,9 +818,7 @@ func reviewPatch(patch, cwd string) (text string, files []string, withheld bool)
 		body, paths = nil, nil
 	}
 	for _, line := range strings.Split(patch, "\n") {
-		// Trimmed because Codex accepts padded headers: a missed one would
-		// file the next section under the previous, possibly secret, name.
-		m := patchFileLine.FindStringSubmatch(strings.TrimSpace(line))
+		m := patchFileLine.FindStringSubmatch(strings.TrimRight(line, " \t\r"))
 		if m == nil {
 			body = append(body, line)
 			continue
@@ -806,7 +827,7 @@ func reviewPatch(patch, cwd string) (text string, files []string, withheld bool)
 		if m[1] != "Move to" {
 			flush()
 		}
-		out = append(out, strings.TrimSpace(line))
+		out = append(out, line)
 		paths = append(paths, path)
 		files = append(files, relativeTo(path, cwd))
 	}
