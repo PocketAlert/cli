@@ -2,6 +2,8 @@
 // overwrites this file; "pocketalert hooks uninstall --agent opencode" removes it.
 // Works in OpenCode 1 (server) and OpenCode 2 (setup).
 import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import { win32 } from "node:path"
 
 const commands = __COMMANDS__
 
@@ -10,11 +12,25 @@ process.once("exit", () => {
   for (const entry of waiting.values()) entry.child?.kill()
 })
 
+// Windows looks for a bare name in the current folder first, and that is the
+// project: a pocketalert.exe in somebody's repository must not run.
+const executable = (name) => {
+  if (process.platform !== "win32" || win32.isAbsolute(name)) return name
+  return (process.env.PATH ?? "")
+    .split(";")
+    .map((dir) => dir.replaceAll('"', ""))
+    .filter((dir) => win32.isAbsolute(dir))
+    .map((dir) => `${dir}\\${name}.exe`)
+    .find((file) => existsSync(file))
+}
+
 // Runs a Pocket Alert hook. Any failure means "no decision", so the prompt in
 // OpenCode stays the way to answer.
 const run = (command, input, onStart) =>
   new Promise((resolve) => {
-    const child = spawn(command[0], command.slice(1), { stdio: ["pipe", "pipe", "ignore"], windowsHide: true })
+    const file = executable(command[0])
+    if (!file) return resolve({})
+    const child = spawn(file, command.slice(1), { stdio: ["pipe", "pipe", "ignore"], windowsHide: true })
     onStart?.(child)
     let out = ""
     child.stdout.on("data", (chunk) => (out += chunk))
@@ -55,8 +71,9 @@ const asked = async (request, reply) => {
       tool_input: tool?.input ?? request.metadata ?? {},
     }
     // The patterns are not the whole command, so without the tool call there is
-    // nothing safe to approve from the phone.
-    if (request.fromTool && !tool?.input) {
+    // nothing safe to approve from the phone. Until the tool runs, its input is
+    // still being written.
+    if (request.fromTool && !(tool?.status === "running" && tool.input)) {
       if (commands.notice) await run(commands.notice, input)
       return
     }
@@ -120,7 +137,7 @@ const server = async ({ client, directory }) => {
                 path: { id: properties.sessionID, messageID: properties.tool.messageID },
               })
               const part = data?.parts.find((p) => p.type === "tool" && p.callID === properties.tool.callID)
-              return part && { name: part.tool, input: part.state?.input }
+              return part && { name: part.tool, input: part.state?.input, status: part.state?.status }
             },
           },
           reply(properties),
@@ -187,7 +204,7 @@ const setup = (ctx) => {
               const messages = await ctx.session.context({ sessionID: data.sessionID })
               const message = messages.find((m) => m.id === data.source.messageID)
               const part = message?.content?.find((p) => p.type === "tool" && p.id === data.source.id)
-              return part && { name: part.name, input: part.state?.input }
+              return part && { name: part.name, input: part.state?.input, status: part.state?.status }
             },
           },
           (decision, message) =>

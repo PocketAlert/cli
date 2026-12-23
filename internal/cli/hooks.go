@@ -591,8 +591,8 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *hookInput) e
 	if timeout < approvalMinTimeout {
 		timeout = approvalMinTimeout
 	}
-	if ambiguousPatch(in) {
-		return a.hookNotify(ctx, o, in, "answer in the terminal", "This patch can't be shown reliably on the phone. Review it on the computer.")
+	if !reviewable(in) {
+		return a.hookNotify(ctx, o, in, "answer in the terminal", "This request can't be shown reliably on the phone. Review it on the computer.")
 	}
 	question, details, hidden := describeToolCall(in)
 	what := "approve?"
@@ -742,7 +742,7 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 		}
 		note = str("description")
 		shown["command"], shown["description"], shown["dangerouslyDisableSandbox"] = true, true, true
-	case (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") && pathKey != "":
+	case fileEditTools[name] && pathKey != "":
 		question = tool + " " + displayText(relativeTo(str(pathKey), in.Cwd))
 		// Only the path the question names: a second one goes to details.
 		shown[pathKey] = true
@@ -778,7 +778,7 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 		question += secretWithheldNote
 		hidden = true
 	}
-	if file := str(pathKey); file != "" && isSecretFile(file, rest) {
+	if file := secretFile(input, rest); file != "" {
 		// Values never leave the machine: the push goes through FCM/APNs and
 		// may show on the lock screen. Key names are enough to spot an
 		// injected NODE_OPTIONS or registry override. Agents name the content
@@ -788,8 +788,7 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 			if slices.Contains(filePathKeys, k) {
 				continue
 			}
-			switch v.(type) {
-			case string, []any, map[string]any:
+			if carriesText(v) {
 				rest[k] = secretSummary(v, isKeyMaterial(file, v))
 				withheld = true
 			}
@@ -808,8 +807,11 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 			hidden = true
 		}
 	}
-	if in.Permission != "" && in.source().canonicalTool(in.Permission) != name &&
-		!(in.Permission == "edit" && (name == "Write" || name == "apply_patch")) {
+	otherPermission := in.source().canonicalTool(in.Permission) != name &&
+		!(in.Permission == "edit" && (name == "Write" || name == "apply_patch"))
+	// For a tool we don't know, the input may not name what is asked for.
+	namesTarget := !knownTool(name) && slices.ContainsFunc(in.Patterns, func(p string) bool { return p != "*" })
+	if in.Permission != "" && (otherPermission || namesTarget) {
 		// OpenCode may ask for something beside the tool: a folder outside the
 		// project, a repeated call.
 		details = joinLines(displayText("permission: "+in.Permission+" "+strings.Join(in.Patterns, ", ")), details)
@@ -831,7 +833,85 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 	return question, details, hidden || cutQ || cut
 }
 
-var filePathKeys = []string{"file_path", "filePath", "notebook_path", "notebookPath", "path"}
+var (
+	filePathKeys  = []string{"file_path", "filePath", "notebook_path", "notebookPath", "path"}
+	patchTextKeys = []string{"command", "patchText", "patch", "input"}
+
+	fileEditTools = map[string]bool{"Edit": true, "Write": true, "MultiEdit": true, "NotebookEdit": true}
+)
+
+// requiredKeys lists the fields that say what a known tool will do, by any of
+// the names agents use. nil means we don't know the tool.
+func requiredKeys(tool string) []string {
+	switch {
+	case tool == "Bash" || tool == "PowerShell":
+		return []string{"command"}
+	case fileEditTools[tool]:
+		return filePathKeys
+	case tool == "WebFetch":
+		return []string{"url"}
+	case tool == "WebSearch":
+		return []string{"query"}
+	case tool == "apply_patch":
+		return patchTextKeys
+	}
+	return nil
+}
+
+func knownTool(tool string) bool { return requiredKeys(tool) != nil }
+
+// reviewable reports whether the phone can show what the call really does. If
+// not, approving it there would be blind, so the terminal has to decide.
+func reviewable(in *hookInput) bool {
+	var input map[string]any
+	_ = json.Unmarshal(in.ToolInput, &input)
+	name := in.source().canonicalTool(in.ToolName)
+	if keys := requiredKeys(name); keys != nil {
+		value := ""
+		for _, k := range keys {
+			s, _ := input[k].(string)
+			if strings.TrimSpace(s) == "" {
+				continue
+			}
+			// Two names for one field: we can't tell which the agent reads.
+			if value != "" && s != value {
+				return false
+			}
+			value = s
+		}
+		if value == "" {
+			return false
+		}
+	}
+	// Only file tools have nothing but file content to withhold. Elsewhere a
+	// path to .env would hide a command or a destination.
+	if !fileEditTools[name] && secretFile(input, input) != "" {
+		for k, v := range input {
+			if !slices.Contains(filePathKeys, k) && carriesText(v) {
+				return false
+			}
+		}
+	}
+	return !ambiguousPatch(in)
+}
+
+// secretFile returns the first path in the input that points to a secret file.
+func secretFile(input, fields map[string]any) string {
+	for _, k := range filePathKeys {
+		if s, _ := input[k].(string); s != "" && isSecretFile(s, fields) {
+			return s
+		}
+	}
+	return ""
+}
+
+func carriesText(v any) bool {
+	switch v.(type) {
+	case string, []any, map[string]any:
+		return true
+	}
+	return false
+}
 
 // filePathKey finds the input field with the file a tool works on.
 func filePathKey(tool string, input map[string]any) string {
@@ -853,7 +933,7 @@ func patchTextKey(tool string, input map[string]any) string {
 	if tool != "apply_patch" {
 		return ""
 	}
-	for _, k := range []string{"command", "patchText", "patch", "input"} {
+	for _, k := range patchTextKeys {
 		if s, _ := input[k].(string); s != "" {
 			return k
 		}
