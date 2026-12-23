@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -30,12 +32,27 @@ type hookAgent struct {
 	// means the agent has nothing left to notify about.
 	notifyMatcher string
 	promptMatcher string
+	// ownNotify: the notify event is separate from permission prompts, so it
+	// needs no matcher and the prompts need a push of their own.
+	ownNotify bool
 
 	flat       bool // an event lists commands directly, without matcher groups
 	versioned  bool // the file needs "version": 1
 	ownFile    bool // the file holds only our hooks
 	timeoutKey string
 	timeout    func(time.Duration) int
+
+	// render writes the hooks as a file of their own instead of entries in a
+	// JSON settings file.
+	render   func([]hookEntry) ([]byte, error)
+	fileMode fs.FileMode
+
+	// plainDecision: answers are {"decision": "approve" | "block"}, not Claude
+	// Code's nested object.
+	plainDecision bool
+	// ack is printed by hooks of agents that expect JSON even when there is
+	// nothing to decide.
+	ack string
 
 	// tools maps the agent's tool names to the ones describeToolCall knows.
 	tools map[string]string
@@ -70,6 +87,26 @@ func inHome(envDir, dotDir string, file ...string) func() (string, error) {
 		}
 		return filepath.Join(append([]string{dir}, file...)...), nil
 	}
+}
+
+// openCodeUserFile: OpenCode follows XDG on every system, Windows included.
+func openCodeUserFile() (string, error) {
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(dir, "opencode", "plugins", "pocketalert.js"), nil
+}
+
+func devinUserFile() (string, error) {
+	if dir := os.Getenv("APPDATA"); runtime.GOOS == "windows" && dir != "" {
+		return filepath.Join(dir, "devin", "config.json"), nil
+	}
+	return inHome("", ".config", "devin", "config.json")()
 }
 
 func inProject(parts ...string) func() (string, error) {
@@ -197,6 +234,68 @@ var hookAgents = []*hookAgent{
 		timeoutKey: "timeout",
 		timeout:    timeoutSeconds,
 		after:      "Restart Cursor if the hooks don't show up in its settings.",
+	},
+	{
+		name:  "opencode",
+		label: "OpenCode",
+		files: map[hookScope]func() (string, error){
+			scopeUser:    openCodeUserFile,
+			scopeProject: inProject(".opencode", "plugins", "pocketalert.js"),
+		},
+		approveEvent:  "permission.asked",
+		notifyEvent:   "question.asked",
+		stopEvent:     "session.idle",
+		ownNotify:     true,
+		render:        renderOpenCode,
+		fileMode:      0o644,
+		plainDecision: true,
+		tools: map[string]string{
+			"bash":      "Bash",
+			"shell":     "Bash",
+			"write":     "Write",
+			"edit":      "Edit",
+			"patch":     "apply_patch",
+			"webfetch":  "WebFetch",
+			"websearch": "WebSearch",
+		},
+		after: "Restart OpenCode to load them.",
+	},
+	{
+		// Windsurf is Devin Desktop now; it shares hooks with Devin CLI.
+		name:    "devin",
+		label:   "Devin",
+		aliases: []string{"windsurf", "devin-desktop", "devin-cli"},
+		files: map[hookScope]func() (string, error){
+			scopeUser:    devinUserFile,
+			scopeProject: inProject(".devin", "config.json"),
+			scopeLocal:   inProject(".devin", "config.local.json"),
+		},
+		approveEvent:  hookEventPermission,
+		stopEvent:     hookEventStop,
+		timeoutKey:    "timeout",
+		timeout:       timeoutSeconds,
+		plainDecision: true,
+		tools: map[string]string{
+			"exec":          "Bash",
+			"write":         "Write",
+			"edit":          "Edit",
+			"notebook_edit": "NotebookEdit",
+			"webfetch":      "WebFetch",
+		},
+		after: "Start a new Devin session to load them; /hooks lists what is loaded.",
+	},
+	{
+		name:  "cline",
+		label: "Cline",
+		files: map[hookScope]func() (string, error){
+			scopeUser:    inHome("", "Documents", "Cline", "Hooks", clineFile()),
+			scopeProject: inProject(".clinerules", "hooks", clineFile()),
+		},
+		stopEvent: "TaskComplete",
+		render:    renderCline,
+		fileMode:  0o755,
+		ack:       `{"cancel":false,"contextModification":"","errorMessage":""}`,
+		after:     "Cline runs it from the next task on. Hooks must be on in Cline's settings, which is the default.",
 	},
 }
 

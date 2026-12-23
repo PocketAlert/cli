@@ -22,7 +22,7 @@ Find out when a deploy finishes, a backup fails or a server goes down, without w
 - **Never miss a long job.** `pocketalert exec -- make release` notifies you with the exit code, the duration and the last lines of output.
 - **Watch logs.** Pipe `tail -f` into `pocketalert watch`; bursts arrive as one push.
 - **Ask and wait.** `pocketalert ask "Deploy?"` blocks until you tap Approve or Deny, and the exit code tells your script which.
-- **Approve coding agents from your phone.** `pocketalert hooks install` turns permission prompts of Claude Code, Codex and Qwen Code into a push with Approve / Deny / Reply buttons. Gemini CLI, Copilot CLI, Factory Droid and Cursor get notifications.
+- **Approve coding agents from your phone.** `pocketalert hooks install` turns permission prompts of Claude Code, Codex, Qwen Code, OpenCode and Devin (Windsurf) into a push with Approve / Deny / Reply buttons. Gemini CLI, Copilot CLI, Factory Droid, Cursor and Cline get notifications.
 - **Alert levels.** Levels run from `silent` to `critical`, and critical alerts get through Do Not Disturb.
 - **Action buttons.** Open a URL, call a webhook or copy text right from the notification.
 - **Scheduled delivery.** Send at a set time or after a delay, and cancel any time.
@@ -50,9 +50,10 @@ To receive it, install the Pocket Alert app ([iOS](https://apps.apple.com/us/app
 |---|---|
 | Homebrew (macOS, Linux) | `brew install pocketalert/tap/pocketalert` |
 | Script (macOS, Linux) | `curl -fsSL https://raw.githubusercontent.com/PocketAlert/cli/main/install.sh \| sh` |
+| PowerShell (Windows) | `irm https://raw.githubusercontent.com/PocketAlert/cli/main/install.ps1 \| iex` |
 | Go | `go install github.com/PocketAlert/cli/cmd/pocketalert@latest` |
 
-The script checks the SHA-256 checksum and installs to `/usr/local/bin`, or to `~/.local/bin` if it can't write there. To pin a version, set `POCKETALERT_VERSION=v2.1.0`.
+Both scripts check the SHA-256 checksum. On macOS and Linux the binary goes to `/usr/local/bin`, or to `~/.local/bin` if that is not writable. On Windows it goes to `%LOCALAPPDATA%\Programs\pocketalert`, which is added to your PATH; no administrator rights are needed. To pin a version, set `POCKETALERT_VERSION=v2.1.0`.
 
 <details>
 <summary><b>Manual download</b></summary>
@@ -170,12 +171,17 @@ pocketalert hooks uninstall --agent codex
 | Claude Code | `claude-code` (default) | ✓ | ✓ | ✓ |
 | Codex | `codex` | ✓ | ✓ | ✓ |
 | Qwen Code | `qwen-code` | ✓ | ✓ | ✓ |
+| OpenCode | `opencode` | ✓ | ✓ | ✓ |
+| Devin (Windsurf) | `windsurf` | ✓ | ✓ | ✓ |
 | Gemini CLI | `gemini-cli` | | ✓ | ✓ |
 | Copilot CLI | `copilot` | | ✓ | ✓ |
 | Factory Droid | `droid` | | ✓ | ✓ |
 | Cursor | `cursor` | | | ✓ |
+| Cline | `cline` | | | ✓ |
 
-The last four have no hook that runs only when they are about to ask and accepts an answer, so you still approve on the computer.
+The last five have no hook that runs only when they are about to ask and accepts an answer, so you still approve on the computer.
+
+In OpenCode the prompt also stays open on the computer: whoever answers first decides, and the push goes away. Windsurf is now Devin Desktop, and the same hooks work in Devin CLI. For Cline the hook covers the editor extension and the CLI.
 
 After installing, restart the agent. Codex also skips new hooks until you open `/hooks` and trust them, and asks again after every change.
 

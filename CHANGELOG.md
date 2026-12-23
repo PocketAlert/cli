@@ -4,7 +4,8 @@
 
 ### Added
 - `ask <question>`: a push with answer buttons; waits for the answer, prints it, exits 0 (first option), 1 (another option or text) or 2 (no answer). `--options`, `--text`, `--default`, `--timeout`, `--details`, delivery flags, `--json`.
-- `hooks install|uninstall|status --agent <name>`: hooks for coding agents. In Claude Code (default), Codex and Qwen Code, permission prompts become a push with Approve / Deny / Reply buttons (a text reply denies and tells the agent why; Approve and Reply need an unlocked phone), plus pushes when the agent needs input or finishes. Gemini CLI, Copilot CLI and Factory Droid get the notifications, Cursor a push when it finishes. `--scope user|project|local`, `--timeout`, `--on-timeout deny|ask`, `--no-approve`, `--no-notify`, `--no-stop`. Both need the `/v1/ask` API.
+- `hooks install|uninstall|status --agent <name>`: hooks for coding agents. In Claude Code (default), Codex, Qwen Code, OpenCode (1.x and 2.x) and Devin (Desktop, formerly Windsurf, and CLI), permission prompts become a push with Approve / Deny / Reply buttons (a text reply denies and tells the agent why; Approve and Reply need an unlocked phone), plus pushes when the agent needs input or finishes. Gemini CLI, Copilot CLI and Factory Droid get the notifications, Cursor and Cline a push when they finish. `--scope user|project|local`, `--timeout`, `--on-timeout deny|ask`, `--no-approve`, `--no-notify`, `--no-stop`. Both need the `/v1/ask` API.
+- `install.ps1`: a one-line installer for Windows.
 
 ### Deprecated
 - `apikeys create`: API keys are created in the web console, where you choose their permissions and expiry.

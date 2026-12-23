@@ -15,7 +15,7 @@ func agentHome(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	for _, v := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "CLAUDE_PROJECT_DIR"} {
+	for _, v := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "CLAUDE_PROJECT_DIR", "DEVIN_PROJECT_DIR", "XDG_CONFIG_HOME", "APPDATA"} {
 		t.Setenv(v, "")
 	}
 	wd, _ := os.Getwd()
@@ -40,6 +40,7 @@ func TestHooksInstallPerAgent(t *testing.T) {
 		{"copilot", ".copilot/hooks/pocketalert.json", map[string]string{"notification": "permission_prompt|elicitation_dialog", "agentStop": ""}, true, "timeoutSec", 30},
 		{"droid", ".factory/settings.local.json", map[string]string{"Notification": "permission_prompt|elicitation_dialog", "Stop": ""}, false, "timeout", 30},
 		{"cursor", ".cursor/hooks.json", map[string]string{"stop": ""}, true, "timeout", 30},
+		{"windsurf", ".config/devin/config.json", map[string]string{"PermissionRequest": "", "Stop": ""}, false, "timeout", 660},
 	}
 	for _, c := range cases {
 		t.Run(c.agent, func(t *testing.T) {

@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,14 +68,14 @@ func (a *app) hooksCmd() *cobra.Command {
 		Short: "Connect AI agents to your phone: approvals and notifications",
 		Long: `Connect a coding agent to Pocket Alert through its own hooks.
 
-Claude Code, Codex and Qwen Code: a permission prompt becomes a push with
-Approve / Deny / Reply buttons, and you get a push when a turn is finished.
-Replying with text denies the action and passes your text to the agent as the
-reason.
+Claude Code, Codex, Qwen Code, OpenCode and Devin (Windsurf): a permission
+prompt becomes a push with Approve / Deny / Reply buttons, and you get a push
+when a turn is finished. Replying with text denies the action and passes your
+text to the agent as the reason.
 
 Gemini CLI, Copilot CLI and Factory Droid: a push when the agent needs you and
-when it finishes. Cursor: a push when it finishes. None of them has a hook that
-answers only permission prompts, so you still approve on the computer.
+when it finishes. Cursor and Cline: a push when it finishes. None of them has a
+hook that answers only permission prompts, so you still approve on the computer.
 
 No answer before --timeout counts as Deny (or, with --on-timeout ask, falls
 back to the prompt in the terminal). If the API can't be reached, the hook
@@ -86,7 +88,7 @@ steps aside and the agent asks in the terminal as usual.`,
 func bindHookTarget(cmd *cobra.Command, o *hooksOpts) {
 	f := cmd.Flags()
 	f.StringVar(&o.agent, "agent", hookAgentClaude, "Agent to configure: "+hookAgentNames())
-	f.StringVar(&o.scope, "scope", string(scopeUser), "Where: user (all projects), project (this repo, shared via git) or local (this checkout only, Claude Code and Droid)")
+	f.StringVar(&o.scope, "scope", string(scopeUser), "Where: user (all projects), project (this repo, shared via git) or local (this checkout only: Claude Code, Droid, Devin)")
 }
 
 func (a *app) hooksInstallCmd() *cobra.Command {
@@ -121,23 +123,21 @@ func (a *app) hooksInstallCmd() *cobra.Command {
 			if len(entries) == 0 {
 				return fmt.Errorf("nothing to install: every hook %s supports is turned off", agent.label)
 			}
-			settings, err := readSettings(path)
-			if err != nil {
+			if err := portableCommand(entries[0].args[0], runtime.GOOS); err != nil && agent.render == nil {
 				return err
 			}
 			if a.cfg.APIKey == "" {
 				fmt.Fprintf(a.stderr, "Warning: no API key yet. Run `pocketalert auth` (or set POCKETALERT_API_KEY for %s) or the hooks will stay silent.\n", agent.label)
 			}
-			replaced := agent.removeHooks(settings)
-			agent.addHooks(settings, entries)
-			if err := writeSettings(path, settings); err != nil {
+			replaced, events, err := agent.install(path, entries)
+			if err != nil {
 				return err
 			}
 			if a.json {
-				return printJSONValue(a.stdout, map[string]any{"agent": agent.name, "settings": path, "events": agent.installedEvents(settings)})
+				return printJSONValue(a.stdout, map[string]any{"agent": agent.name, "settings": path, "events": events})
 			}
 			verb := "Installed"
-			if replaced > 0 {
+			if replaced {
 				verb = "Updated"
 			}
 			fmt.Fprintf(a.stdout, "%s Pocket Alert hooks for %s in %s\n", verb, agent.label, path)
@@ -148,6 +148,9 @@ func (a *app) hooksInstallCmd() *cobra.Command {
 				fmt.Fprintf(a.stdout, "You still approve on the computer: %s has no hook that answers only its permission prompts.\n", agent.label)
 			}
 			fmt.Fprintln(a.stdout, agent.after)
+			if runtime.GOOS == "windows" {
+				fmt.Fprintln(a.stdout, "If you have just installed pocketalert, do that from a new terminal: programs started earlier don't see it on PATH.")
+			}
 			if hookScope(o.scope) == scopeProject {
 				fmt.Fprintln(a.stdout, "Project scope is shared via git: everyone who opens this repo runs these hooks with their own API key.")
 			}
@@ -181,20 +184,9 @@ func (a *app) hooksUninstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			settings, err := readSettings(path)
+			removed, err := agent.uninstall(path)
 			if err != nil {
 				return err
-			}
-			removed := agent.removeHooks(settings)
-			if removed > 0 {
-				if agent.emptyOwnFile(settings) {
-					err = os.Remove(path)
-				} else {
-					err = writeSettings(path, settings)
-				}
-				if err != nil {
-					return err
-				}
 			}
 			if a.json {
 				return printJSONValue(a.stdout, map[string]any{"agent": agent.name, "settings": path, "removed": removed})
@@ -248,10 +240,10 @@ func (a *app) hooksStatusCmd() *cobra.Command {
 						seen[abs] = true
 					}
 					st := scopeStatus{Agent: agent.name, Scope: string(s), Settings: path, Events: []string{}}
-					if settings, err := readSettings(path); err != nil {
+					if events, err := agent.installed(path); err != nil {
 						st.Error = err.Error()
 					} else {
-						st.Events = agent.installedEvents(settings)
+						st.Events = events
 					}
 					out = append(out, st)
 				}
@@ -268,7 +260,7 @@ func (a *app) hooksStatusCmd() *cobra.Command {
 				case len(st.Events) > 0:
 					state = strings.Join(st.Events, ", ")
 				case name == "":
-					// Seven agents by three files: list only what is there.
+					// Ten agents by three files: list only what is there.
 					continue
 				}
 				shown++
@@ -308,22 +300,23 @@ func hookEntries(agent *hookAgent, o *hooksOpts) ([]hookEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	command := func(event string, extra ...string) string {
-		parts := []string{shellQuote(bin), "hook", agent.name, event}
+	args := func(event string, extra ...string) []string {
+		out := []string{bin, "hook", agent.name, event}
 		if o.application != "" {
-			parts = append(parts, "--app", shellQuote(o.application))
+			out = append(out, "--app", o.application)
 		}
 		if o.device != "" {
-			parts = append(parts, "--device", shellQuote(o.device))
+			out = append(out, "--device", o.device)
 		}
-		return strings.Join(append(parts, extra...), " ")
+		return append(out, extra...)
 	}
 	var out []hookEntry
 	approve := agent.approveEvent != "" && !o.noApprove
 	if approve {
 		out = append(out, hookEntry{
 			event:   agent.approveEvent,
-			command: command("permission-request", "--timeout", o.timeout.String(), "--on-timeout", o.onTimeout),
+			role:    roleApprove,
+			args:    args(eventRequest, "--timeout", o.timeout.String(), "--on-timeout", o.onTimeout),
 			timeout: o.timeout + hookTimeoutMargin,
 			purpose: "approve or deny from the phone",
 		})
@@ -335,19 +328,49 @@ func hookEntries(agent *hookAgent, o *hooksOpts) ([]hookEntry, error) {
 			matcher = agent.notifyMatcher
 		}
 		purpose := "push when " + agent.label + " needs you"
-		switch {
-		case agent.notifyEvent != "" && matcher != "":
-			out = append(out, hookEntry{event: agent.notifyEvent, matcher: matcher, command: command("notification"), timeout: hookPushTimeout, purpose: purpose})
-		case agent.notifyEvent == "" && agent.approveEvent != "" && !approve:
-			// Codex has no notification event: the permission hook sends a
-			// push and leaves the decision to the terminal.
-			out = append(out, hookEntry{event: agent.approveEvent, command: command("permission-notice"), timeout: hookPushTimeout, purpose: purpose})
+		if agent.notifyEvent != "" && (matcher != "" || agent.ownNotify) {
+			out = append(out, hookEntry{event: agent.notifyEvent, matcher: matcher, role: roleNotify, args: args("notification"), timeout: hookPushTimeout, purpose: purpose})
+		}
+		if agent.approveEvent != "" && !approve && (agent.notifyEvent == "" || agent.ownNotify) {
+			// No notification covers permission prompts here: the permission
+			// hook sends a push and leaves the decision to the terminal.
+			out = append(out, hookEntry{event: agent.approveEvent, role: roleNotice, args: args(eventNotice), timeout: hookPushTimeout, purpose: purpose})
 		}
 	}
 	if !o.noStop {
-		out = append(out, hookEntry{event: agent.stopEvent, command: command("stop"), timeout: hookPushTimeout, purpose: "push when " + agent.label + " finishes"})
+		out = append(out, hookEntry{event: agent.stopEvent, role: roleStop, args: args("stop"), timeout: hookPushTimeout, purpose: "push when " + agent.label + " finishes"})
 	}
 	return out, nil
+}
+
+const (
+	eventRequest = "permission-request"
+	eventNotice  = "permission-notice"
+)
+
+// noticeArgs turns the approval command into one that only notifies.
+func noticeArgs(approve []string) []string {
+	out := []string{}
+	for i := 0; i < len(approve); i++ {
+		switch approve[i] {
+		case "--timeout", "--on-timeout":
+			i++
+		case eventRequest:
+			out = append(out, eventNotice)
+		default:
+			out = append(out, approve[i])
+		}
+	}
+	return out
+}
+
+// portableCommand: on Windows an agent may run hooks in cmd, PowerShell or Git
+// Bash, and no way to write a full path works in all three.
+func portableCommand(bin, goos string) error {
+	if goos != "windows" || !strings.ContainsAny(bin, `\/`) {
+		return nil
+	}
+	return fmt.Errorf("pocketalert is not on your PATH, and hooks on Windows need it there. Add %s to PATH, open a new terminal and run this again", filepath.Dir(bin))
 }
 
 // hookBinary prefers the name on PATH so upgrades that move the binary (brew
@@ -393,6 +416,14 @@ func (a *app) hookRunCmd() *cobra.Command {
 				fmt.Fprintf(a.stderr, "pocketalert: unsupported agent %q\n", args[0])
 				return nil
 			}
+			// Devin loads Claude Code's hooks as well and expects another
+			// answer format: its own hooks do the work there.
+			if agent == claudeAgent && os.Getenv("DEVIN_PROJECT_DIR") != "" {
+				return nil
+			}
+			if agent.ack != "" {
+				fmt.Fprintln(a.stdout, agent.ack)
+			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM)
 			defer stop()
 
@@ -406,16 +437,17 @@ func (a *app) hookRunCmd() *cobra.Command {
 				return nil
 			}
 			switch args[1] {
-			case "permission-request":
+			case eventRequest:
 				err = a.hookPermission(ctx, &o, &in)
-			case "permission-notice":
+			case eventNotice:
 				question, _, _ := describeToolCall(&in)
 				err = a.hookNotify(ctx, &o, &in, "needs your approval", question)
 			case "notification":
 				err = a.hookNotify(ctx, &o, &in, in.Title, in.Message)
 			case "stop":
-				// Cursor reports a turn the user stopped themselves as aborted.
-				if in.StopHookActive || in.Status == "aborted" {
+				// Cursor reports a turn the user stopped themselves as aborted;
+				// Cline also reports its subagents.
+				if in.StopHookActive || in.Status == "aborted" || in.ParentAgentID != "" {
 					return nil
 				}
 				what, msg := "Done", in.finalMessage()
@@ -441,7 +473,7 @@ func (a *app) hookRunCmd() *cobra.Command {
 }
 
 // hookInput covers the fields of every supported agent. Most share Claude
-// Code's names; the ones below the gap are Gemini CLI's and Cursor's own.
+// Code's names; the ones below the gap are other agents' own.
 type hookInput struct {
 	agent *hookAgent
 
@@ -456,6 +488,22 @@ type hookInput struct {
 	PromptResponse string   `json:"prompt_response"`
 	Status         string   `json:"status"`
 	WorkspaceRoots []string `json:"workspace_roots"`
+
+	// OpenCode: what is being asked for, when it isn't the tool itself.
+	Permission string   `json:"permission"`
+	Patterns   []string `json:"patterns"`
+
+	// Cline: the extension nests the result, the CLI has it in turn.
+	ClineRoots    []string `json:"workspaceRoots"`
+	ParentAgentID string   `json:"parent_agent_id"`
+	TaskComplete  struct {
+		TaskMetadata struct {
+			Result string `json:"result"`
+		} `json:"taskMetadata"`
+	} `json:"taskComplete"`
+	Turn struct {
+		OutputText string `json:"outputText"`
+	} `json:"turn"`
 }
 
 func (in *hookInput) source() *hookAgent {
@@ -466,7 +514,7 @@ func (in *hookInput) source() *hookAgent {
 }
 
 func (in *hookInput) finalMessage() string {
-	for _, m := range []string{in.LastAssistantMessage, in.PromptResponse} {
+	for _, m := range []string{in.LastAssistantMessage, in.PromptResponse, in.TaskComplete.TaskMetadata.Result, in.Turn.OutputText} {
 		if strings.TrimSpace(m) != "" {
 			return m
 		}
@@ -476,8 +524,11 @@ func (in *hookInput) finalMessage() string {
 
 func (in *hookInput) project() string {
 	dir := in.Cwd
-	if len(in.WorkspaceRoots) > 0 {
-		dir = in.WorkspaceRoots[0]
+	if roots := append(in.WorkspaceRoots, in.ClineRoots...); len(roots) > 0 {
+		dir = roots[0]
+	}
+	if in.source().name == "devin" {
+		dir = os.Getenv("DEVIN_PROJECT_DIR")
 	}
 	// Only Claude Code's own: another agent started from it inherits the variable.
 	if p := os.Getenv("CLAUDE_PROJECT_DIR"); p != "" && in.source() == claudeAgent {
@@ -519,7 +570,14 @@ type permissionDecision struct {
 	Message  string `json:"message,omitempty"`
 }
 
-func (a *app) writePermissionDecision(d permissionDecision) error {
+func (a *app) writePermissionDecision(ag *hookAgent, d permissionDecision) error {
+	if ag.plainDecision {
+		out := map[string]string{"decision": "approve"}
+		if d.Behavior != "allow" {
+			out = map[string]string{"decision": "block", "reason": d.Message}
+		}
+		return json.NewEncoder(a.stdout).Encode(out)
+	}
 	return json.NewEncoder(a.stdout).Encode(map[string]any{
 		"hookSpecificOutput": map[string]any{
 			"hookEventName": hookEventPermission,
@@ -564,15 +622,15 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *hookInput) e
 	switch {
 	case q.Status == "answered" && q.Answer != nil:
 		if q.Answer.Option != nil && *q.Answer.Option == "Approve" {
-			return a.writePermissionDecision(permissionDecision{Behavior: "allow"})
+			return a.writePermissionDecision(in.source(), permissionDecision{Behavior: "allow"})
 		}
 		msg := "Denied from the phone."
 		if q.Answer.Text != nil && strings.TrimSpace(*q.Answer.Text) != "" {
 			msg = "Denied from the phone: " + strings.TrimSpace(*q.Answer.Text)
 		}
-		return a.writePermissionDecision(permissionDecision{Behavior: "deny", Message: msg})
+		return a.writePermissionDecision(in.source(), permissionDecision{Behavior: "deny", Message: msg})
 	case q.Status == "expired" && o.onTimeout == "deny":
-		return a.writePermissionDecision(permissionDecision{
+		return a.writePermissionDecision(in.source(), permissionDecision{
 			Behavior: "deny",
 			Message:  fmt.Sprintf("No answer on the phone within %s, so this was denied. Ask the user before trying again.", timeout),
 		})
@@ -669,26 +727,23 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 	if tool == "" {
 		tool = "a tool"
 	}
-	var note, file, patch string
+	pathKey := filePathKey(name, input)
+	patchKey := patchTextKey(name, input)
+	var note, patch string
 	var withheldPatch bool
 	// Every input field reaches the phone: what the question shows, and the
 	// rest in details, so no flag or file content is approved unseen.
 	shown := map[string]bool{}
 	switch {
-	case name == "Bash" && strings.TrimSpace(str("command")) != "":
+	case (name == "Bash" || name == "PowerShell") && strings.TrimSpace(str("command")) != "":
 		question = "Run: " + displayText(str("command"))
 		if v, _ := input["dangerouslyDisableSandbox"].(bool); v {
 			question = "Run WITHOUT SANDBOX: " + displayText(str("command"))
 		}
 		note = str("description")
 		shown["command"], shown["description"], shown["dangerouslyDisableSandbox"] = true, true, true
-	case (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") && (str("file_path") != "" || str("notebook_path") != ""):
-		pathKey := "file_path"
-		if name == "NotebookEdit" || str("file_path") == "" {
-			pathKey = "notebook_path"
-		}
-		file = str(pathKey)
-		question = tool + " " + displayText(relativeTo(file, in.Cwd))
+	case (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") && pathKey != "":
+		question = tool + " " + displayText(relativeTo(str(pathKey), in.Cwd))
 		// Only the path the question names: a second one goes to details.
 		shown[pathKey] = true
 	case name == "WebFetch" && str("url") != "":
@@ -697,10 +752,10 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 	case name == "WebSearch" && str("query") != "":
 		question = "Search the web: " + displayText(str("query"))
 		shown["query"] = true
-	case name == "apply_patch" && str("command") != "":
-		// Codex edits files with one patch text for all of them.
+	case patchKey != "":
+		// One patch text for all the files it changes.
 		var files []string
-		patch, files, withheldPatch = reviewPatch(str("command"), in.Cwd)
+		patch, files, withheldPatch = reviewPatch(str(patchKey), in.Cwd)
 		question = "Patch " + displayText(strings.Join(files, ", "))
 		if len(files) == 0 {
 			question = "Apply a patch"
@@ -717,19 +772,24 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 		}
 	}
 	if patch != "" {
-		rest["command"] = patch
+		rest[patchKey] = patch
 	}
 	if withheldPatch {
 		question += secretWithheldNote
 		hidden = true
 	}
-	if file != "" && isSecretFile(file, rest) {
+	if file := str(pathKey); file != "" && isSecretFile(file, rest) {
 		// Values never leave the machine: the push goes through FCM/APNs and
 		// may show on the lock screen. Key names are enough to spot an
-		// injected NODE_OPTIONS or registry override.
+		// injected NODE_OPTIONS or registry override. Agents name the content
+		// differently, so everything that can carry text is withheld.
 		withheld := false
-		for _, k := range []string{"content", "old_string", "new_string", "edits", "new_source"} {
-			if v, ok := rest[k]; ok {
+		for k, v := range rest {
+			if slices.Contains(filePathKeys, k) {
+				continue
+			}
+			switch v.(type) {
+			case string, []any, map[string]any:
 				rest[k] = secretSummary(v, isKeyMaterial(file, v))
 				withheld = true
 			}
@@ -748,6 +808,12 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 			hidden = true
 		}
 	}
+	if in.Permission != "" && in.source().canonicalTool(in.Permission) != name &&
+		!(in.Permission == "edit" && (name == "Write" || name == "apply_patch")) {
+		// OpenCode may ask for something beside the tool: a folder outside the
+		// project, a repeated call.
+		details = joinLines(displayText("permission: "+in.Permission+" "+strings.Join(in.Patterns, ", ")), details)
+	}
 	var cutQ bool
 	question, cutQ = elide(question, approvalQuestionMax)
 	// The server trims a push body by bytes from the end, so a question that
@@ -765,6 +831,36 @@ func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 	return question, details, hidden || cutQ || cut
 }
 
+var filePathKeys = []string{"file_path", "filePath", "notebook_path", "notebookPath", "path"}
+
+// filePathKey finds the input field with the file a tool works on.
+func filePathKey(tool string, input map[string]any) string {
+	keys := filePathKeys
+	if tool == "NotebookEdit" {
+		keys = append([]string{"notebook_path", "notebookPath"}, keys...)
+	}
+	for _, k := range keys {
+		if s, _ := input[k].(string); s != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+// patchTextKey finds the input field with the patch text. Codex calls it
+// command, OpenCode patchText.
+func patchTextKey(tool string, input map[string]any) string {
+	if tool != "apply_patch" {
+		return ""
+	}
+	for _, k := range []string{"command", "patchText", "patch", "input"} {
+		if s, _ := input[k].(string); s != "" {
+			return k
+		}
+	}
+	return ""
+}
+
 const secretWithheldNote = " (content withheld: secret file)"
 
 var patchFileLine = regexp.MustCompile(`^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$`)
@@ -774,14 +870,14 @@ var patchFileLine = regexp.MustCompile(`^\*\*\* (Add File|Update File|Delete Fil
 // the content can't be attributed: read one way, code hides behind a withheld
 // .env; read the other, the .env values leak.
 func ambiguousPatch(in *hookInput) bool {
-	if in.source().canonicalTool(in.ToolName) != "apply_patch" {
+	var input map[string]any
+	_ = json.Unmarshal(in.ToolInput, &input)
+	key := patchTextKey(in.source().canonicalTool(in.ToolName), input)
+	if key == "" {
 		return false
 	}
-	var input struct {
-		Command string `json:"command"`
-	}
-	_ = json.Unmarshal(in.ToolInput, &input)
-	for _, line := range strings.Split(input.Command, "\n") {
+	patch, _ := input[key].(string)
+	for _, line := range strings.Split(patch, "\n") {
 		if trimmed := strings.TrimSpace(line); !strings.HasPrefix(line, "***") && patchFileLine.MatchString(trimmed) {
 			return true
 		}
@@ -899,7 +995,7 @@ func ciFile(path string) bool {
 }
 
 func startsWithShebang(fields map[string]any) bool {
-	for _, k := range []string{"content", "new_string", "new_source"} {
+	for _, k := range []string{"content", "new_string", "newString", "new_source"} {
 		if v, _ := fields[k].(string); strings.HasPrefix(v, "#!") {
 			return true
 		}

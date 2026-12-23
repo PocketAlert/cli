@@ -31,9 +31,27 @@ const (
 type hookEntry struct {
 	event   string
 	matcher string
-	command string
+	role    string
+	args    []string
 	timeout time.Duration
 	purpose string
+}
+
+// What an entry is for, whatever the agent calls the event.
+const (
+	roleApprove = "approve"
+	roleNotice  = "notice"
+	roleNotify  = "notify"
+	roleStop    = "stop"
+)
+
+// command is the entry as a shell command line.
+func (e hookEntry) command() string {
+	quoted := make([]string, len(e.args))
+	for i, a := range e.args {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " ")
 }
 
 func readSettings(path string) (map[string]any, error) {
@@ -44,28 +62,19 @@ func readSettings(path string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Windows PowerShell and Notepad save UTF-8 with a byte order mark.
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	if len(bytes.TrimSpace(data)) == 0 {
 		return map[string]any{}, nil
 	}
 	var settings map[string]any
 	if err := json.Unmarshal(data, &settings); err != nil {
-		return nil, fmt.Errorf("%s is not valid JSON, fix it first: %w", path, err)
+		return nil, fmt.Errorf("%s is not valid JSON (comments are not supported, a rewrite would lose them), fix it first: %w", path, err)
 	}
 	return settings, nil
 }
 
-// writeSettings replaces the file atomically. The temp file gets a random name
-// with O_EXCL (a planted symlink can't redirect the write), and a settings
-// file that is itself a symlink (dotfiles setups) is updated in place at its
-// target instead of being replaced by a regular file.
 func writeSettings(path string, settings map[string]any) error {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -73,7 +82,21 @@ func writeSettings(path string, settings map[string]any) error {
 	if err := enc.Encode(settings); err != nil {
 		return err
 	}
-	mode := fs.FileMode(0o644)
+	return writeFileAtomic(path, buf.Bytes(), 0o644)
+}
+
+// writeFileAtomic replaces the file atomically. The temp file gets a random name
+// with O_EXCL (a planted symlink can't redirect the write), and a settings
+// file that is itself a symlink (dotfiles setups) is updated in place at its
+// target instead of being replaced by a regular file.
+func writeFileAtomic(path string, data []byte, mode fs.FileMode) error {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	}
@@ -83,7 +106,7 @@ func writeSettings(path string, settings map[string]any) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -176,7 +199,7 @@ func (ag *hookAgent) addHooks(settings map[string]any, entries []hookEntry) {
 	}
 	for _, e := range entries {
 		list, _ := hooks[e.event].([]any)
-		cmd := map[string]any{"type": "command", "command": e.command}
+		cmd := map[string]any{"type": "command", "command": e.command()}
 		if e.timeout > 0 {
 			cmd[ag.timeoutKey] = ag.timeout(e.timeout)
 		}
