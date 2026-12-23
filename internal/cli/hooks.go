@@ -38,9 +38,10 @@ const (
 	// Kept under common proxy read timeouts; the hook keeps asking until the
 	// question closes.
 	approvalPollSlice = 25
-	// Claude Code kills a hook at its timeout, so it gets room beyond the
+	// Agents kill a hook at its timeout, so it gets room beyond the
 	// question to report the outcome.
-	hookTimeoutMargin = 60
+	hookTimeoutMargin = time.Minute
+	hookPushTimeout   = 30 * time.Second
 )
 
 var askPollGap = time.Second
@@ -62,17 +63,21 @@ type hooksOpts struct {
 func (a *app) hooksCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hooks",
-		Short: "Approve AI agent actions from your phone (Claude Code hooks)",
-		Long: `Connect Claude Code to Pocket Alert.
+		Short: "Connect AI agents to your phone: approvals and notifications",
+		Long: `Connect a coding agent to Pocket Alert through its own hooks.
 
-Once installed, a permission prompt in Claude Code becomes a push with
-Approve / Deny / Reply buttons, and you get a push when Claude needs input or
-finishes a turn. Replying with text denies the action and passes your text
-to Claude as the reason.
+Claude Code, Codex and Qwen Code: a permission prompt becomes a push with
+Approve / Deny / Reply buttons, and you get a push when a turn is finished.
+Replying with text denies the action and passes your text to the agent as the
+reason.
+
+Gemini CLI, Copilot CLI and Factory Droid: a push when the agent needs you and
+when it finishes. Cursor: a push when it finishes. None of them has a hook that
+answers only permission prompts, so you still approve on the computer.
 
 No answer before --timeout counts as Deny (or, with --on-timeout ask, falls
 back to the prompt in the terminal). If the API can't be reached, the hook
-steps aside and Claude Code asks in the terminal as usual.`,
+steps aside and the agent asks in the terminal as usual.`,
 	}
 	cmd.AddCommand(a.hooksInstallCmd(), a.hooksUninstallCmd(), a.hooksStatusCmd())
 	return cmd
@@ -80,28 +85,23 @@ steps aside and Claude Code asks in the terminal as usual.`,
 
 func bindHookTarget(cmd *cobra.Command, o *hooksOpts) {
 	f := cmd.Flags()
-	f.StringVar(&o.agent, "agent", hookAgentClaude, "Agent to configure (claude-code)")
-	f.StringVar(&o.scope, "scope", string(scopeUser), "Settings file: user (all projects), project (.claude/settings.json, shared) or local (.claude/settings.local.json)")
-}
-
-func checkHookAgent(agent string) error {
-	if agent != hookAgentClaude {
-		return fmt.Errorf("--agent %q is not supported yet; supported: %s", agent, hookAgentClaude)
-	}
-	return nil
+	f.StringVar(&o.agent, "agent", hookAgentClaude, "Agent to configure: "+hookAgentNames())
+	f.StringVar(&o.scope, "scope", string(scopeUser), "Where: user (all projects), project (this repo, shared via git) or local (this checkout only, Claude Code and Droid)")
 }
 
 func (a *app) hooksInstallCmd() *cobra.Command {
 	o := hooksOpts{}
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "Add Pocket Alert hooks to Claude Code settings",
+		Short: "Add Pocket Alert hooks to an agent's settings",
 		Example: `  pocketalert hooks install
+  pocketalert hooks install --agent codex
   pocketalert hooks install --scope project --app <app-tid> --timeout 5m
   pocketalert hooks install --no-stop --on-timeout ask`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkHookAgent(o.agent); err != nil {
+			agent, err := findHookAgent(o.agent)
+			if err != nil {
 				return err
 			}
 			if o.timeout < approvalMinTimeout || o.timeout > approvalMaxTimeout {
@@ -110,41 +110,44 @@ func (a *app) hooksInstallCmd() *cobra.Command {
 			if o.onTimeout != "deny" && o.onTimeout != "ask" {
 				return fmt.Errorf("--on-timeout must be deny or ask")
 			}
-			if o.noApprove && o.noNotify && o.noStop {
-				return fmt.Errorf("nothing to install: every hook is turned off")
-			}
-			if a.cfg.APIKey == "" {
-				fmt.Fprintln(a.stderr, "Warning: no API key yet. Run `pocketalert auth` (or set POCKETALERT_API_KEY for Claude Code) or the hooks will stay silent.")
-			}
-			path, err := claudeSettingsPath(hookScope(o.scope))
+			path, err := agent.settingsPath(hookScope(o.scope))
 			if err != nil {
 				return err
+			}
+			entries, err := hookEntries(agent, &o)
+			if err != nil {
+				return err
+			}
+			if len(entries) == 0 {
+				return fmt.Errorf("nothing to install: every hook %s supports is turned off", agent.label)
 			}
 			settings, err := readSettings(path)
 			if err != nil {
 				return err
 			}
-			entries, err := hookEntries(&o)
-			if err != nil {
-				return err
+			if a.cfg.APIKey == "" {
+				fmt.Fprintf(a.stderr, "Warning: no API key yet. Run `pocketalert auth` (or set POCKETALERT_API_KEY for %s) or the hooks will stay silent.\n", agent.label)
 			}
-			replaced := removeOurHooks(settings)
-			addHooks(settings, entries)
+			replaced := agent.removeHooks(settings)
+			agent.addHooks(settings, entries)
 			if err := writeSettings(path, settings); err != nil {
 				return err
 			}
 			if a.json {
-				return printJSONValue(a.stdout, map[string]any{"settings": path, "events": entryEvents(entries)})
+				return printJSONValue(a.stdout, map[string]any{"agent": agent.name, "settings": path, "events": agent.installedEvents(settings)})
 			}
 			verb := "Installed"
 			if replaced > 0 {
 				verb = "Updated"
 			}
-			fmt.Fprintf(a.stdout, "%s Pocket Alert hooks in %s\n", verb, path)
+			fmt.Fprintf(a.stdout, "%s Pocket Alert hooks for %s in %s\n", verb, agent.label, path)
 			for _, e := range entries {
-				fmt.Fprintf(a.stdout, "  %-18s %s\n", e.event, hookPurpose(e.event))
+				fmt.Fprintf(a.stdout, "  %-18s %s\n", e.event, e.purpose)
 			}
-			fmt.Fprintln(a.stdout, "Restart Claude Code (or open /hooks) to load them.")
+			if agent.approveEvent == "" {
+				fmt.Fprintf(a.stdout, "You still approve on the computer: %s has no hook that answers only its permission prompts.\n", agent.label)
+			}
+			fmt.Fprintln(a.stdout, agent.after)
 			if hookScope(o.scope) == scopeProject {
 				fmt.Fprintln(a.stdout, "Project scope is shared via git: everyone who opens this repo runs these hooks with their own API key.")
 			}
@@ -157,9 +160,9 @@ func (a *app) hooksInstallCmd() *cobra.Command {
 	f.StringVarP(&o.device, "device", "d", "", "Device TID (default: every device)")
 	f.DurationVar(&o.timeout, "timeout", approvalDefaultTimeout, "How long to wait for an answer on the phone")
 	f.StringVar(&o.onTimeout, "on-timeout", "deny", "No answer in time: deny, or ask (fall back to the terminal prompt)")
-	f.BoolVar(&o.noApprove, "no-approve", false, "Don't route permission prompts to the phone")
-	f.BoolVar(&o.noNotify, "no-notify", false, "No push when Claude needs input")
-	f.BoolVar(&o.noStop, "no-stop", false, "No push when Claude finishes a turn")
+	f.BoolVar(&o.noApprove, "no-approve", false, "Don't answer permission prompts from the phone, only notify about them")
+	f.BoolVar(&o.noNotify, "no-notify", false, "No push when the agent needs input")
+	f.BoolVar(&o.noStop, "no-stop", false, "No push when the agent finishes a turn")
 	return cmd
 }
 
@@ -167,13 +170,14 @@ func (a *app) hooksUninstallCmd() *cobra.Command {
 	o := hooksOpts{}
 	cmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "Remove Pocket Alert hooks from Claude Code settings",
+		Short: "Remove Pocket Alert hooks from an agent's settings",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkHookAgent(o.agent); err != nil {
+			agent, err := findHookAgent(o.agent)
+			if err != nil {
 				return err
 			}
-			path, err := claudeSettingsPath(hookScope(o.scope))
+			path, err := agent.settingsPath(hookScope(o.scope))
 			if err != nil {
 				return err
 			}
@@ -181,14 +185,19 @@ func (a *app) hooksUninstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			removed := removeOurHooks(settings)
+			removed := agent.removeHooks(settings)
 			if removed > 0 {
-				if err := writeSettings(path, settings); err != nil {
+				if agent.emptyOwnFile(settings) {
+					err = os.Remove(path)
+				} else {
+					err = writeSettings(path, settings)
+				}
+				if err != nil {
 					return err
 				}
 			}
 			if a.json {
-				return printJSONValue(a.stdout, map[string]any{"settings": path, "removed": removed})
+				return printJSONValue(a.stdout, map[string]any{"agent": agent.name, "settings": path, "removed": removed})
 			}
 			if removed == 0 {
 				fmt.Fprintf(a.stdout, "No Pocket Alert hooks in %s\n", path)
@@ -203,39 +212,54 @@ func (a *app) hooksUninstallCmd() *cobra.Command {
 }
 
 func (a *app) hooksStatusCmd() *cobra.Command {
-	var agent string
+	var name string
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show where Pocket Alert hooks are installed",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := checkHookAgent(agent); err != nil {
-				return err
+			agents := hookAgents
+			if name != "" {
+				agent, err := findHookAgent(name)
+				if err != nil {
+					return err
+				}
+				agents = []*hookAgent{agent}
 			}
 			type scopeStatus struct {
+				Agent    string   `json:"agent"`
 				Scope    string   `json:"scope"`
 				Settings string   `json:"settings"`
 				Events   []string `json:"events"`
 				Error    string   `json:"error,omitempty"`
 			}
 			var out []scopeStatus
-			for _, s := range []hookScope{scopeUser, scopeProject, scopeLocal} {
-				path, err := claudeSettingsPath(s)
-				if err != nil {
-					return err
+			for _, agent := range agents {
+				seen := map[string]bool{}
+				for _, s := range agent.scopes() {
+					path, err := agent.settingsPath(s)
+					if err != nil {
+						return err
+					}
+					// In the home directory the project file is the user file.
+					if abs := realPath(path); seen[abs] {
+						continue
+					} else {
+						seen[abs] = true
+					}
+					st := scopeStatus{Agent: agent.name, Scope: string(s), Settings: path, Events: []string{}}
+					if settings, err := readSettings(path); err != nil {
+						st.Error = err.Error()
+					} else {
+						st.Events = agent.installedEvents(settings)
+					}
+					out = append(out, st)
 				}
-				st := scopeStatus{Scope: string(s), Settings: path, Events: []string{}}
-				settings, err := readSettings(path)
-				if err != nil {
-					st.Error = err.Error()
-				} else {
-					st.Events = entryEvents(ourHooks(settings))
-				}
-				out = append(out, st)
 			}
 			if a.json {
 				return printJSONValue(a.stdout, out)
 			}
+			shown := 0
 			for _, st := range out {
 				state := "not installed"
 				switch {
@@ -243,8 +267,15 @@ func (a *app) hooksStatusCmd() *cobra.Command {
 					state = "error: " + st.Error
 				case len(st.Events) > 0:
 					state = strings.Join(st.Events, ", ")
+				case name == "":
+					// Seven agents by three files: list only what is there.
+					continue
 				}
-				fmt.Fprintf(a.stdout, "%-8s %s\n         %s\n", st.Scope, st.Settings, state)
+				shown++
+				fmt.Fprintf(a.stdout, "%-12s %-8s %s\n             %s\n", st.Agent, st.Scope, st.Settings, state)
+			}
+			if shown == 0 {
+				fmt.Fprintf(a.stdout, "No hooks installed. Run `pocketalert hooks install --agent <name>`.\nAgents: %s\n", hookAgentNames())
 			}
 			if a.cfg.APIKey == "" {
 				fmt.Fprintln(a.stdout, "\nNo API key: run `pocketalert auth`, the hooks need it.")
@@ -252,8 +283,18 @@ func (a *app) hooksStatusCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&agent, "agent", hookAgentClaude, "Agent (claude-code)")
+	cmd.Flags().StringVar(&name, "agent", "", "Only this agent (default: all): "+hookAgentNames())
 	return cmd
+}
+
+func realPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	return path
 }
 
 func printJSONValue(w io.Writer, v any) error {
@@ -262,38 +303,13 @@ func printJSONValue(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-func hookPurpose(event string) string {
-	switch event {
-	case hookEventPermission:
-		return "approve or deny from the phone"
-	case hookEventNotification:
-		return "push when Claude needs input"
-	case hookEventStop:
-		return "push when Claude finishes"
-	}
-	return ""
-}
-
-func entryEvents(entries []hookEntry) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, e := range entries {
-		if !seen[e.event] {
-			seen[e.event] = true
-			out = append(out, e.event)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func hookEntries(o *hooksOpts) ([]hookEntry, error) {
+func hookEntries(agent *hookAgent, o *hooksOpts) ([]hookEntry, error) {
 	bin, err := hookBinary()
 	if err != nil {
 		return nil, err
 	}
 	command := func(event string, extra ...string) string {
-		parts := []string{shellQuote(bin), "hook", hookAgentClaude, event}
+		parts := []string{shellQuote(bin), "hook", agent.name, event}
 		if o.application != "" {
 			parts = append(parts, "--app", shellQuote(o.application))
 		}
@@ -303,23 +319,33 @@ func hookEntries(o *hooksOpts) ([]hookEntry, error) {
 		return strings.Join(append(parts, extra...), " ")
 	}
 	var out []hookEntry
-	if !o.noApprove {
+	approve := agent.approveEvent != "" && !o.noApprove
+	if approve {
 		out = append(out, hookEntry{
-			event:   hookEventPermission,
+			event:   agent.approveEvent,
 			command: command("permission-request", "--timeout", o.timeout.String(), "--on-timeout", o.onTimeout),
-			timeout: int(o.timeout/time.Second) + hookTimeoutMargin,
+			timeout: o.timeout + hookTimeoutMargin,
+			purpose: "approve or deny from the phone",
 		})
 	}
 	if !o.noNotify {
 		// With approvals on, permission prompts already reach the phone.
-		matcher := "elicitation_dialog"
-		if o.noApprove {
-			matcher = "permission_prompt|elicitation_dialog"
+		matcher := agent.promptMatcher
+		if approve {
+			matcher = agent.notifyMatcher
 		}
-		out = append(out, hookEntry{event: hookEventNotification, matcher: matcher, command: command("notification"), timeout: 30})
+		purpose := "push when " + agent.label + " needs you"
+		switch {
+		case agent.notifyEvent != "" && matcher != "":
+			out = append(out, hookEntry{event: agent.notifyEvent, matcher: matcher, command: command("notification"), timeout: hookPushTimeout, purpose: purpose})
+		case agent.notifyEvent == "" && agent.approveEvent != "" && !approve:
+			// Codex has no notification event: the permission hook sends a
+			// push and leaves the decision to the terminal.
+			out = append(out, hookEntry{event: agent.approveEvent, command: command("permission-notice"), timeout: hookPushTimeout, purpose: purpose})
+		}
 	}
 	if !o.noStop {
-		out = append(out, hookEntry{event: hookEventStop, command: command("stop"), timeout: 30})
+		out = append(out, hookEntry{event: agent.stopEvent, command: command("stop"), timeout: hookPushTimeout, purpose: "push when " + agent.label + " finishes"})
 	}
 	return out, nil
 }
@@ -351,26 +377,26 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// hookRunCmd is what Claude Code runs. It reads the event from stdin and
-// never fails the agent: on any error it says so on stderr and exits 0
-// without a decision, so Claude Code falls back to its own prompt.
+// hookRunCmd is what the agent runs. It reads the event from stdin and never
+// fails the agent: on any error it says so on stderr and exits 0 without a
+// decision, so the agent falls back to its own prompt.
 func (a *app) hookRunCmd() *cobra.Command {
 	var o hooksOpts
 	cmd := &cobra.Command{
-		Use:       "hook <agent> <event>",
-		Short:     "Run a Pocket Alert hook (called by the agent)",
-		Hidden:    true,
-		Args:      cobra.ExactArgs(2),
-		ValidArgs: []string{hookAgentClaude},
+		Use:    "hook <agent> <event>",
+		Short:  "Run a Pocket Alert hook (called by the agent)",
+		Hidden: true,
+		Args:   cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if args[0] != hookAgentClaude {
+			agent, err := findHookAgent(args[0])
+			if err != nil {
 				fmt.Fprintf(a.stderr, "pocketalert: unsupported agent %q\n", args[0])
 				return nil
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM)
 			defer stop()
 
-			var in claudeHookInput
+			in := hookInput{agent: agent}
 			data, err := io.ReadAll(io.LimitReader(a.stdin, 4<<20))
 			if err == nil {
 				err = json.Unmarshal(data, &in)
@@ -382,17 +408,21 @@ func (a *app) hookRunCmd() *cobra.Command {
 			switch args[1] {
 			case "permission-request":
 				err = a.hookPermission(ctx, &o, &in)
+			case "permission-notice":
+				question, _, _ := describeToolCall(&in)
+				err = a.hookNotify(ctx, &o, &in, "needs your approval", question)
 			case "notification":
 				err = a.hookNotify(ctx, &o, &in, in.Title, in.Message)
 			case "stop":
-				if in.StopHookActive {
+				// Cursor reports a turn the user stopped themselves as aborted.
+				if in.StopHookActive || in.Status == "aborted" {
 					return nil
 				}
-				msg := in.LastAssistantMessage
-				if strings.TrimSpace(msg) == "" {
-					msg = "Finished, waiting for you."
+				what, msg := "Done", in.finalMessage()
+				if in.Status == "error" {
+					what, msg = "Stopped with an error", "The agent stopped with an error."
 				}
-				err = a.hookNotify(ctx, &o, &in, "Done", msg)
+				err = a.hookNotify(ctx, &o, &in, what, msg)
 			default:
 				err = fmt.Errorf("unknown event %q", args[1])
 			}
@@ -410,22 +440,47 @@ func (a *app) hookRunCmd() *cobra.Command {
 	return cmd
 }
 
-type claudeHookInput struct {
-	SessionID            string          `json:"session_id"`
+// hookInput covers the fields of every supported agent. Most share Claude
+// Code's names; the ones below the gap are Gemini CLI's and Cursor's own.
+type hookInput struct {
+	agent *hookAgent
+
 	Cwd                  string          `json:"cwd"`
-	HookEventName        string          `json:"hook_event_name"`
 	ToolName             string          `json:"tool_name"`
 	ToolInput            json.RawMessage `json:"tool_input"`
 	Message              string          `json:"message"`
 	Title                string          `json:"title"`
-	NotificationType     string          `json:"notification_type"`
 	StopHookActive       bool            `json:"stop_hook_active"`
 	LastAssistantMessage string          `json:"last_assistant_message"`
+
+	PromptResponse string   `json:"prompt_response"`
+	Status         string   `json:"status"`
+	WorkspaceRoots []string `json:"workspace_roots"`
 }
 
-func (in *claudeHookInput) project() string {
+func (in *hookInput) source() *hookAgent {
+	if in.agent == nil {
+		return claudeAgent
+	}
+	return in.agent
+}
+
+func (in *hookInput) finalMessage() string {
+	for _, m := range []string{in.LastAssistantMessage, in.PromptResponse} {
+		if strings.TrimSpace(m) != "" {
+			return m
+		}
+	}
+	return "Finished, waiting for you."
+}
+
+func (in *hookInput) project() string {
 	dir := in.Cwd
-	if p := os.Getenv("CLAUDE_PROJECT_DIR"); p != "" {
+	if len(in.WorkspaceRoots) > 0 {
+		dir = in.WorkspaceRoots[0]
+	}
+	// Only Claude Code's own: another agent started from it inherits the variable.
+	if p := os.Getenv("CLAUDE_PROJECT_DIR"); p != "" && in.source() == claudeAgent {
 		dir = p
 	}
 	if dir == "" {
@@ -434,8 +489,8 @@ func (in *claudeHookInput) project() string {
 	return filepath.Base(dir)
 }
 
-func (in *claudeHookInput) titled(what string) string {
-	t := "Claude Code"
+func (in *hookInput) titled(what string) string {
+	t := in.source().label
 	if p := in.project(); p != "" {
 		t += " · " + p
 	}
@@ -445,7 +500,7 @@ func (in *claudeHookInput) titled(what string) string {
 	return clip(t, 200)
 }
 
-func (a *app) hookNotify(ctx context.Context, o *hooksOpts, in *claudeHookInput, what, message string) error {
+func (a *app) hookNotify(ctx context.Context, o *hooksOpts, in *hookInput, what, message string) error {
 	if strings.TrimSpace(message) == "" {
 		return nil
 	}
@@ -473,7 +528,7 @@ func (a *app) writePermissionDecision(d permissionDecision) error {
 	})
 }
 
-func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *claudeHookInput) error {
+func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *hookInput) error {
 	timeout := o.timeout
 	if timeout < approvalMinTimeout {
 		timeout = approvalMinTimeout
@@ -494,12 +549,12 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *claudeHookIn
 			{ID: "Deny", Label: "Deny", Destructive: true},
 		},
 		AllowText:       true,
-		TextPlaceholder: "Deny and tell Claude why",
+		TextPlaceholder: "Deny and tell " + in.source().label + " why",
 		Timeout:         int(timeout / time.Second),
 		ApplicationID:   o.application,
 		DeviceID:        o.device,
 	}
-	q, err := a.awaitAnswer(ctx, req, timeout+hookTimeoutMargin/2*time.Second, nil)
+	q, err := a.awaitAnswer(ctx, req, timeout+hookTimeoutMargin/2, nil)
 	if err != nil {
 		return err
 	}
@@ -519,14 +574,14 @@ func (a *app) hookPermission(ctx context.Context, o *hooksOpts, in *claudeHookIn
 			Message:  fmt.Sprintf("No answer on the phone within %s, so this was denied. Ask the user before trying again.", timeout),
 		})
 	}
-	// Cancelled, or expired with --on-timeout ask: no decision, Claude Code
-	// asks in the terminal.
+	// Cancelled, or expired with --on-timeout ask: no decision, the agent asks
+	// in the terminal.
 	return nil
 }
 
 // awaitAnswer creates the question and keeps asking in short slices until it
 // closes. If the hook is stopped first (the user answered in the terminal,
-// Claude Code timed out), the question is cancelled so the push goes away.
+// the agent timed it out), the question is cancelled so the push goes away.
 // rawOut, when set, receives the last response body for --json.
 func (a *app) awaitAnswer(ctx context.Context, req api.AskCreate, limit time.Duration, rawOut *[]byte) (*api.Question, error) {
 	ctx, cancel := context.WithTimeout(ctx, limit)
@@ -598,44 +653,57 @@ func (a *app) cancelQuestion(path string) {
 // marked, whitespace padding is collapsed, and a long value keeps its end
 // (where an appended "; curl … | sh" would be) with the hidden length stated.
 // hidden reports that part of the call could not be shown.
-func describeToolCall(in *claudeHookInput) (question, details string, hidden bool) {
+func describeToolCall(in *hookInput) (question, details string, hidden bool) {
 	var input map[string]any
 	_ = json.Unmarshal(in.ToolInput, &input)
 	str := func(key string) string {
 		s, _ := input[key].(string)
 		return s
 	}
-	tool := displayText(in.ToolName)
+	// Known tools go by one name whatever the agent calls them.
+	name := in.source().canonicalTool(in.ToolName)
+	tool := displayText(name)
 	if tool == "" {
 		tool = "a tool"
 	}
-	var note, file string
+	var note, file, patch string
+	var withheldPatch bool
 	// Every input field reaches the phone: what the question shows, and the
 	// rest in details, so no flag or file content is approved unseen.
 	shown := map[string]bool{}
 	switch {
-	case in.ToolName == "Bash" && strings.TrimSpace(str("command")) != "":
+	case name == "Bash" && strings.TrimSpace(str("command")) != "":
 		question = "Run: " + displayText(str("command"))
 		if v, _ := input["dangerouslyDisableSandbox"].(bool); v {
 			question = "Run WITHOUT SANDBOX: " + displayText(str("command"))
 		}
 		note = str("description")
 		shown["command"], shown["description"], shown["dangerouslyDisableSandbox"] = true, true, true
-	case (in.ToolName == "Edit" || in.ToolName == "Write" || in.ToolName == "MultiEdit" || in.ToolName == "NotebookEdit") && (str("file_path") != "" || str("notebook_path") != ""):
+	case (name == "Edit" || name == "Write" || name == "MultiEdit" || name == "NotebookEdit") && (str("file_path") != "" || str("notebook_path") != ""):
 		pathKey := "file_path"
-		if in.ToolName == "NotebookEdit" || str("file_path") == "" {
+		if name == "NotebookEdit" || str("file_path") == "" {
 			pathKey = "notebook_path"
 		}
 		file = str(pathKey)
 		question = tool + " " + displayText(relativeTo(file, in.Cwd))
 		// Only the path the question names: a second one goes to details.
 		shown[pathKey] = true
-	case in.ToolName == "WebFetch" && str("url") != "":
+	case name == "WebFetch" && str("url") != "":
 		question = "Fetch " + displayText(str("url"))
 		shown["url"] = true
-	case in.ToolName == "WebSearch" && str("query") != "":
+	case name == "WebSearch" && str("query") != "":
 		question = "Search the web: " + displayText(str("query"))
 		shown["query"] = true
+	case name == "apply_patch" && str("command") != "":
+		// Codex edits files with one patch text for all of them.
+		var files []string
+		patch, files, withheldPatch = reviewPatch(str("command"), in.Cwd)
+		question = "Patch " + displayText(strings.Join(files, ", "))
+		if len(files) == 0 {
+			question = "Apply a patch"
+		}
+		note = str("description")
+		shown["description"] = true
 	default:
 		question = "Use " + tool
 	}
@@ -644,6 +712,13 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 		if !shown[k] {
 			rest[k] = v
 		}
+	}
+	if patch != "" {
+		rest["command"] = patch
+	}
+	if withheldPatch {
+		question += secretWithheldNote
+		hidden = true
 	}
 	if file != "" && isSecretFile(file, rest) {
 		// Values never leave the machine: the push goes through FCM/APNs and
@@ -659,7 +734,7 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 		if withheld {
 			// In the question, not only in details: approving it approves
 			// content nobody on the phone has seen.
-			question += " (content withheld: secret file)"
+			question += secretWithheldNote
 			hidden = true
 		}
 	}
@@ -677,7 +752,7 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 	cutQ = cutQ || len(question) > approvalPushSafeBytes
 	if note = displayText(note); note != "" {
 		// Written by the model, so it is labelled and never replaces the call.
-		details = joinLines(details, "Claude says: "+note)
+		details = joinLines(details, in.source().label+" says: "+note)
 	}
 	if in.Cwd != "" {
 		details = joinLines(details, "in "+displayText(in.Cwd))
@@ -685,6 +760,58 @@ func describeToolCall(in *claudeHookInput) (question, details string, hidden boo
 	var cut bool
 	details, cut = elide(details, approvalDetailsMax)
 	return question, details, hidden || cutQ || cut
+}
+
+const secretWithheldNote = " (content withheld: secret file)"
+
+var patchFileLine = regexp.MustCompile(`^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$`)
+
+// reviewPatch lists the files a Codex patch touches and replaces the lines of
+// secret files with a summary. The other files stay readable, so a harmless
+// .env edit can't be used to hide what else the patch does.
+func reviewPatch(patch, cwd string) (text string, files []string, withheld bool) {
+	var out, body, paths []string
+	flush := func() {
+		// Without the +/- column the content reads as the file does.
+		plain := make([]string, len(body))
+		for i, l := range body {
+			plain[i] = l
+			if l != "" && strings.ContainsRune("+- ", rune(l[0])) {
+				plain[i] = l[1:]
+			}
+		}
+		content := strings.Join(plain, "\n")
+		secret, keys := false, false
+		for _, p := range paths {
+			secret = secret || isSecretFile(p, map[string]any{"content": content})
+			keys = keys || isKeyMaterial(p, content)
+		}
+		if secret && strings.TrimSpace(content) != "" {
+			out = append(out, "["+secretSummary(content, keys)+"]")
+			withheld = true
+		} else {
+			out = append(out, body...)
+		}
+		body, paths = nil, nil
+	}
+	for _, line := range strings.Split(patch, "\n") {
+		// Trimmed because Codex accepts padded headers: a missed one would
+		// file the next section under the previous, possibly secret, name.
+		m := patchFileLine.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			body = append(body, line)
+			continue
+		}
+		path := strings.TrimSpace(m[2])
+		if m[1] != "Move to" {
+			flush()
+		}
+		out = append(out, strings.TrimSpace(line))
+		paths = append(paths, path)
+		files = append(files, relativeTo(path, cwd))
+	}
+	flush()
+	return strings.Join(out, "\n"), files, withheld
 }
 
 var secretFileSuffixes = []string{".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfvars", ".env"}

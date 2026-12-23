@@ -8,49 +8,32 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"time"
 )
 
-// Claude Code reads hooks from settings.json files. Install merges ours into
-// the chosen file and leaves everything else as it was; ours are recognised
-// by their command, so install is idempotent and uninstall removes only them.
-
-const hookCommandMarker = " hook claude-code "
+// Agents read hooks from JSON files. Install merges ours into the chosen file
+// and leaves everything else as it was; ours are recognised by their command,
+// so install is idempotent and uninstall removes only them.
 
 type hookScope string
 
 const (
-	scopeUser    hookScope = "user"    // ~/.claude/settings.json
-	scopeProject hookScope = "project" // .claude/settings.json, shared via git
-	scopeLocal   hookScope = "local"   // .claude/settings.local.json, this checkout only
+	scopeUser    hookScope = "user"    // every project on this machine
+	scopeProject hookScope = "project" // this repo, shared via git
+	scopeLocal   hookScope = "local"   // this checkout only
 )
 
-func claudeSettingsPath(scope hookScope) (string, error) {
-	switch scope {
-	case scopeUser:
-		dir := os.Getenv("CLAUDE_CONFIG_DIR")
-		if dir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-			dir = filepath.Join(home, ".claude")
-		}
-		return filepath.Join(dir, "settings.json"), nil
-	case scopeProject:
-		return filepath.Join(".claude", "settings.json"), nil
-	case scopeLocal:
-		return filepath.Join(".claude", "settings.local.json"), nil
-	}
-	return "", fmt.Errorf("--scope must be user, project or local")
-}
-
-// hookEntry is one event registration: {"matcher": ..., "hooks": [...]}.
+// hookEntry is one event registration: {"matcher": ..., "hooks": [...]}, or a
+// bare command for agents without matcher groups.
 type hookEntry struct {
 	event   string
 	matcher string
 	command string
-	timeout int // seconds
+	timeout time.Duration
+	purpose string
 }
 
 func readSettings(path string) (map[string]any, error) {
@@ -118,18 +101,18 @@ func writeSettings(path string, settings map[string]any) error {
 	return os.Rename(tmpName, path)
 }
 
-func isOurHook(h any) bool {
+func (ag *hookAgent) isOurs(h any) bool {
 	m, ok := h.(map[string]any)
 	if !ok {
 		return false
 	}
 	cmd, _ := m["command"].(string)
-	return strings.Contains(cmd, hookCommandMarker)
+	return strings.Contains(cmd, ag.marker())
 }
 
 // removeOurHooks drops our commands from every event, then any registration
 // or event left empty by that. Reports how many commands were removed.
-func removeOurHooks(settings map[string]any) int {
+func (ag *hookAgent) removeHooks(settings map[string]any) int {
 	hooks, ok := settings["hooks"].(map[string]any)
 	if !ok {
 		return 0
@@ -147,10 +130,18 @@ func removeOurHooks(settings map[string]any) int {
 				kept = append(kept, e)
 				continue
 			}
-			list, _ := entry["hooks"].([]any)
+			if ag.isOurs(entry) {
+				removed++
+				continue
+			}
+			list, nested := entry["hooks"].([]any)
+			if !nested {
+				kept = append(kept, entry)
+				continue
+			}
 			others := make([]any, 0, len(list))
 			for _, h := range list {
-				if isOurHook(h) {
+				if ag.isOurs(h) {
 					removed++
 					continue
 				}
@@ -174,7 +165,10 @@ func removeOurHooks(settings map[string]any) int {
 	return removed
 }
 
-func addHooks(settings map[string]any, entries []hookEntry) {
+func (ag *hookAgent) addHooks(settings map[string]any, entries []hookEntry) {
+	if _, ok := settings["version"]; ag.versioned && !ok {
+		settings["version"] = 1
+	}
 	hooks, ok := settings["hooks"].(map[string]any)
 	if !ok {
 		hooks = map[string]any{}
@@ -184,9 +178,12 @@ func addHooks(settings map[string]any, entries []hookEntry) {
 		list, _ := hooks[e.event].([]any)
 		cmd := map[string]any{"type": "command", "command": e.command}
 		if e.timeout > 0 {
-			cmd["timeout"] = e.timeout
+			cmd[ag.timeoutKey] = ag.timeout(e.timeout)
 		}
-		reg := map[string]any{"hooks": []any{cmd}}
+		reg := cmd
+		if !ag.flat {
+			reg = map[string]any{"hooks": []any{cmd}}
+		}
 		if e.matcher != "" {
 			reg["matcher"] = e.matcher
 		}
@@ -194,25 +191,33 @@ func addHooks(settings map[string]any, entries []hookEntry) {
 	}
 }
 
-// ourHooks lists the events and matchers of our installed hooks.
-func ourHooks(settings map[string]any) []hookEntry {
+// installedEvents lists the events our hooks are registered for.
+func (ag *hookAgent) installedEvents(settings map[string]any) []string {
 	hooks, _ := settings["hooks"].(map[string]any)
-	var out []hookEntry
+	out := []string{}
 	for event, raw := range hooks {
 		entries, _ := raw.([]any)
-		for _, e := range entries {
+		if slices.ContainsFunc(entries, func(e any) bool {
 			entry, _ := e.(map[string]any)
-			matcher, _ := entry["matcher"].(string)
 			list, _ := entry["hooks"].([]any)
-			for _, h := range list {
-				if isOurHook(h) {
-					m := h.(map[string]any)
-					cmd, _ := m["command"].(string)
-					timeout, _ := m["timeout"].(float64)
-					out = append(out, hookEntry{event: event, matcher: matcher, command: cmd, timeout: int(timeout)})
-				}
-			}
+			return ag.isOurs(e) || slices.ContainsFunc(list, ag.isOurs)
+		}) {
+			out = append(out, event)
 		}
 	}
+	sort.Strings(out)
 	return out
+}
+
+// emptyOwnFile: nothing but the version is left in a file only we write.
+func (ag *hookAgent) emptyOwnFile(settings map[string]any) bool {
+	if !ag.ownFile {
+		return false
+	}
+	for k := range settings {
+		if k != "version" {
+			return false
+		}
+	}
+	return true
 }
