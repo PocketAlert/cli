@@ -77,6 +77,10 @@ func TestAskRequestBody(t *testing.T) {
 	if opts, _ := body["options"].([]any); len(opts) != 2 || opts[0].(map[string]any)["id"] != "restart" {
 		t.Errorf("options = %v", body["options"])
 	}
+	if opts, _ := body["options"].([]any); len(opts) == 2 &&
+		(opts[0].(map[string]any)["auth"] != true || opts[1].(map[string]any)["auth"] == true) {
+		t.Errorf("only the first option must need an unlocked phone: %v", opts)
+	}
 	if len(f.requests) != 1 {
 		t.Errorf("answered on create must not poll: %d requests", len(f.requests))
 	}

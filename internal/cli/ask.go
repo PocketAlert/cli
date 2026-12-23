@@ -102,7 +102,10 @@ func (o *askOpts) request(question string) (api.AskCreate, error) {
 	req.Timeout = int(o.timeout / time.Second)
 	for _, opt := range o.options {
 		if opt = strings.TrimSpace(opt); opt != "" {
-			req.Options = append(req.Options, api.AskOption{ID: opt, Label: opt})
+			// The first option exits 0 and lets `ask && deploy` go on, so it must
+			// not be tappable on a locked phone.
+			first := len(req.Options) == 0
+			req.Options = append(req.Options, api.AskOption{ID: opt, Label: opt, Auth: first})
 		}
 	}
 	if o.placeholder != "" && !o.allowText {
