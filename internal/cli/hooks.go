@@ -373,10 +373,13 @@ func portableCommand(bin, goos string) error {
 	return fmt.Errorf("pocketalert is not on your PATH, and hooks on Windows need it there. Add %s to PATH, open a new terminal and run this again", filepath.Dir(bin))
 }
 
+// executablePath is a variable so tests can stand in for an installed binary.
+var executablePath = os.Executable
+
 // hookBinary prefers the name on PATH so upgrades that move the binary (brew
 // keeps versions in separate folders) don't break installed hooks.
 func hookBinary() (string, error) {
-	self, err := os.Executable()
+	self, err := executablePath()
 	if err != nil {
 		return "", err
 	}

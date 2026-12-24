@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,27 @@ import (
 	"unicode"
 	"unicode/utf8"
 )
+
+// On Windows hooks can only be installed when pocketalert is on PATH, and the
+// test binary never is: put a stand-in there.
+func TestMain(m *testing.M) {
+	os.Exit(func() int {
+		if runtime.GOOS == "windows" {
+			dir, err := os.MkdirTemp("", "pocketalert-path")
+			if err != nil {
+				panic(err)
+			}
+			defer os.RemoveAll(dir)
+			bin := filepath.Join(dir, "pocketalert.exe")
+			if err := os.WriteFile(bin, nil, 0o755); err != nil {
+				panic(err)
+			}
+			os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			executablePath = func() (string, error) { return bin, nil }
+		}
+		return m.Run()
+	}())
+}
 
 func settingsFile(t *testing.T) string {
 	t.Helper()
@@ -82,7 +104,8 @@ func TestHooksInstallKeepsOtherSettingsAndIsIdempotent(t *testing.T) {
 	if note["matcher"] != "elicitation_dialog" {
 		t.Errorf("notification matcher = %v", note["matcher"])
 	}
-	if info, _ := os.Stat(path); info.Mode().Perm() != 0o600 {
+	// Windows has no permission bits: Go reports 0666 for any writable file.
+	if info, _ := os.Stat(path); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("file mode changed to %v", info.Mode().Perm())
 	}
 
@@ -281,7 +304,7 @@ func TestHookStopAndNotification(t *testing.T) {
 
 func TestDescribeToolCall(t *testing.T) {
 	cases := []struct{ input, question string }{
-		{`{"cwd":"/w","tool_name":"Edit","tool_input":{"file_path":"/w/src/a.go"}}`, "Edit src/a.go"},
+		{`{"cwd":"/w","tool_name":"Edit","tool_input":{"file_path":"/w/src/a.go"}}`, "Edit " + filepath.FromSlash("src/a.go")},
 		{`{"cwd":"/w","tool_name":"Write","tool_input":{"file_path":"/etc/hosts"}}`, "Write /etc/hosts"},
 		{`{"tool_name":"WebFetch","tool_input":{"url":"https://e.com"}}`, "Fetch https://e.com"},
 		{`{"tool_name":"mcp__db__query","tool_input":{"sql":"drop table x"}}`, "Use mcp__db__query"},
@@ -376,7 +399,9 @@ func TestWriteSettingsIgnoresPlantedTempAndKeepsSymlink(t *testing.T) {
 	os.WriteFile(victim, []byte("untouched"), 0o600)
 	path := filepath.Join(dir, "settings.json")
 	// The old fixed temp name, pointed at another file.
-	os.Symlink(victim, path+".pocketalert.tmp")
+	if err := os.Symlink(victim, path+".pocketalert.tmp"); err != nil {
+		t.Skip("symlinks need extra rights on Windows:", err)
+	}
 	if err := writeSettings(path, map[string]any{"a": 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -398,7 +423,7 @@ func TestWriteSettingsIgnoresPlantedTempAndKeepsSymlink(t *testing.T) {
 	if got := readJSONFile(t, real); got["b"] != float64(2) {
 		t.Errorf("target not updated: %v", got)
 	}
-	if info, _ := os.Stat(real); info.Mode().Perm() != 0o600 {
+	if info, _ := os.Stat(real); runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("mode = %v, want 0600", info.Mode().Perm())
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, "dotfiles", ".*.tmp")); len(left) != 0 {
