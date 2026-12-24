@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 ### Added
 - `ask <question>`: a push with answer buttons; waits for the answer, prints it, exits 0 (first option), 1 (another option or text) or 2 (no answer). `--options`, `--text`, `--default`, `--timeout`, `--details`, delivery flags, `--json`.
