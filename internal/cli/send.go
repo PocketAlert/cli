@@ -191,6 +191,6 @@ func (a *app) reportSent(o *messageOpts, res *api.MessageCreated, raw []byte) {
 		}
 	}
 	if len(o.actions) > 0 && len(res.Actions) == 0 {
-		fmt.Fprintln(a.stderr, "note: action buttons were dropped — they need a paid plan")
+		fmt.Fprintln(a.stderr, "note: action buttons were dropped by the server")
 	}
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1
+
+### Changed
+- Action buttons and scheduled delivery work on every plan, so the CLI no longer says they need a paid one.
+
 ## 2.2.0
 
 ### Added

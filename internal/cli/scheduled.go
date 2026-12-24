@@ -16,7 +16,7 @@ func (a *app) scheduledCmd() *cobra.Command {
 		Aliases: []string{"sched"},
 		Short:   "List and cancel scheduled messages",
 		Long: `Scheduled messages are created with "pocketalert send --at" or "--in"
-(paid plans) and delivered later.`,
+and delivered later.`,
 	}
 	cmd.AddCommand(a.scheduledListCmd(), a.scheduledCancelCmd())
 	return cmd

@@ -315,7 +315,7 @@ func (m *uiModel) applySent(msg uiSentMsg) tea.Cmd {
 		text += fmt.Sprintf(" · delivered as %s, %s needs a paid plan", levelName(msg.res.Priority), levelName(want))
 	}
 	if len(msg.opts.actions) > 0 && len(msg.res.Actions) == 0 {
-		text += " · actions need a paid plan"
+		text += " · actions were dropped by the server"
 	}
 	m.loaded[reload] = true
 	m.pending++

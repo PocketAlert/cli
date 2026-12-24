@@ -134,7 +134,7 @@ pocketalert scheduled list
 pocketalert scheduled cancel <tid>
 ```
 
-> The critical level, action buttons, images and scheduling need a paid plan. On the free plan the message is still delivered, and the CLI tells you what was left out.
+> The critical level and images need a paid plan. On the free plan critical is delivered as high and the CLI tells you so; a message with an image is refused with an error.
 
 ## Get notified when a command finishes
 
