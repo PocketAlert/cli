@@ -80,7 +80,7 @@ func TestHooksInstallPerAgent(t *testing.T) {
 			}
 
 			out, _, err := run(t, "", "hooks", "status")
-			if err != nil || strings.Count(out, "\n") != 2 || !strings.Contains(out, c.file) {
+			if err != nil || strings.Count(out, "\n") != 2 || !strings.Contains(out, filepath.FromSlash(c.file)) {
 				t.Errorf("status lists only what is installed: %v\n%s", err, out)
 			}
 			if out, _, err := run(t, "", "hooks", "uninstall", "--agent", c.agent); err != nil || !strings.Contains(out, "Removed") {
